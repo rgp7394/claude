@@ -1,0 +1,2128 @@
+Attribute VB_Name = "Parametrico"
+Option Explicit
+' ============================================================================
+'  PARAMETRICO POR AREA - Base maestra OCM-WBS
+'  Botones: Calcular parametrico por area / Precio por concepto /
+'           10 conceptos mas representativos
+'  Todo el texto se maneja sin acentos en el codigo para evitar problemas
+'  de codificacion; los acentos de las hojas se comparan normalizados.
+' ============================================================================
+
+Private Const HOJA_CFG As String = "CONFIG_PARAM"
+Private Const HOJA_AREAS As String = "AREAS"
+Private Const HOJA_REC As String = "RECETAS"
+Private Const HOJA_PC As String = "PRECIO_CONCEPTO"
+Private Const HOJA_MENU As String = "MENU"
+Private Const HOJA_CM2 As String = "COSTO_M2"
+
+' ---- Base de precios en memoria ----
+Private gN As Long
+Private gProy() As String
+Private gDes() As String
+Private gPart() As String
+Private gCod() As String
+Private gDescO() As String
+Private gDescN() As String
+Private gUniO() As String
+Private gUniN() As String
+Private gPU0() As Double
+Private gPU() As Double
+Private gAnio() As Long
+Private gArch() As String
+Private gConf() As String
+Private clA() As String, clL() As String, clK() As String, clP() As String, clN As Long   ' reglas de clasificacion
+Private gEst() As Boolean   ' monto estimado (sin precio en el documento de origen)
+
+' ---- Parametros ----
+Private pMinDatos As Long
+Private pExcluirEst As Boolean
+Private pRecorte As Double
+Private pAnioDestino As Long
+
+' ============================================================================
+'  Utilerias de texto
+' ============================================================================
+Public Function NormTxt(ByVal s As String) As String
+    Static mapa As Variant, hecho As Boolean
+    Dim i As Long, k As Long, grp As Variant, c As Long
+    If Not hecho Then
+        ' pares: codigos de caracter -> letra sustituta
+        mapa = Array(Array("A", 193, 192, 194, 196, 225, 224, 226, 228), Array("E", 201, 200, 202, 203, 233, 232, 234, 235), _
+                     Array("I", 205, 204, 206, 207, 237, 236, 238, 239), Array("O", 211, 210, 212, 214, 243, 242, 244, 246), _
+                     Array("U", 218, 217, 219, 220, 250, 249, 251, 252), Array("N", 209, 241), Array("2", 178), Array("3", 179), _
+                     Array(" ", 9, 10, 13, 160))
+        hecho = True
+    End If
+    s = UCase$(s)
+    For i = LBound(mapa) To UBound(mapa)
+        grp = mapa(i)
+        For k = 1 To UBound(grp)
+            c = grp(k)
+            If InStr(1, s, ChrW(c), vbBinaryCompare) > 0 Then s = Replace(s, ChrW(c), grp(0))
+        Next k
+    Next i
+    Do While InStr(1, s, "  ", vbBinaryCompare) > 0
+        s = Replace(s, "  ", " ")
+    Loop
+    NormTxt = Trim$(s)
+End Function
+
+Public Function NormUni(ByVal u As String) As String
+    Dim s As String
+    s = NormTxt(u)
+    s = Replace(s, ".", "")
+    s = Replace(s, " ", "")
+    s = Replace(s, "^", "")
+    Select Case s
+        Case "M2", "MT2", "MTS2", "METROCUADRADO", "METROSCUADRADOS"
+            NormUni = "M2"
+        Case "M3", "MT3", "MTS3"
+            NormUni = "M3"
+        Case "PZA", "PZ", "PZAS", "PZS", "PIEZA", "PIEZAS", "U", "UD", "UNIDAD", "JGO", "JUEGO", "EQUIPO", "EQ", "LOTE", "SERV", "SERVICIO"
+            If s = "LOTE" Then
+                NormUni = "LOTE"
+            ElseIf s = "SERV" Or s = "SERVICIO" Then
+                NormUni = "SERV"
+            Else
+                NormUni = "PZA"
+            End If
+        Case "ML", "M", "MTS", "MT", "METRO", "METROS", "MLINEAL"
+            NormUni = "ML"
+        Case "SAL", "SALIDA", "SALIDAS"
+            NormUni = "SALIDA"
+        Case "KG", "KGS", "KILO", "KILOS"
+            NormUni = "KG"
+        Case Else
+            NormUni = s
+    End Select
+End Function
+
+' Palabras clave: grupos separados por ";" (todos obligatorios),
+' alternativas dentro de un grupo separadas por "|" (basta una).
+Private Function CumpleClaves(ByVal descN As String, ByVal incl As String, ByVal excl As String) As Boolean
+    Dim grupos() As String, alts() As String, g As Long, a As Long, ok As Boolean
+    CumpleClaves = False
+    If Len(Trim$(incl)) > 0 Then
+        grupos = Split(incl, ";")
+        For g = LBound(grupos) To UBound(grupos)
+            If Len(Trim$(grupos(g))) > 0 Then
+                alts = Split(grupos(g), "|")
+                ok = False
+                For a = LBound(alts) To UBound(alts)
+                    If Len(Trim$(alts(a))) > 0 Then
+                        If InStr(1, descN, Trim$(alts(a)), vbBinaryCompare) > 0 Then ok = True: Exit For
+                    End If
+                Next a
+                If Not ok Then Exit Function
+            End If
+        Next g
+    End If
+    If Len(Trim$(excl)) > 0 Then
+        alts = Split(excl, "|")
+        For a = LBound(alts) To UBound(alts)
+            If Len(Trim$(alts(a))) > 0 Then
+                If InStr(1, descN, Trim$(alts(a)), vbBinaryCompare) > 0 Then Exit Function
+            End If
+        Next a
+    End If
+    CumpleClaves = True
+End Function
+
+Private Function Recorta(ByVal s As String, ByVal n As Long) As String
+    If n > 0 Then Recorta = Left$(s, n) Else Recorta = s
+End Function
+
+Private Function CumpleUnidad(ByVal uniN As String, ByVal unidades As String) As Boolean
+    Dim alts() As String, a As Long
+    If Len(Trim$(unidades)) = 0 Then CumpleUnidad = True: Exit Function
+    alts = Split(unidades, "|")
+    For a = LBound(alts) To UBound(alts)
+        If NormUni(alts(a)) = uniN Then CumpleUnidad = True: Exit Function
+    Next a
+    CumpleUnidad = False
+End Function
+
+Private Function CumplePartida(ByVal part As String, ByVal prefijos As String) As Boolean
+    Dim alts() As String, a As Long, p As String
+    If Len(Trim$(prefijos)) = 0 Then CumplePartida = True: Exit Function
+    alts = Split(UCase$(prefijos), "|")
+    For a = LBound(alts) To UBound(alts)
+        p = Trim$(alts(a))
+        If Len(p) > 0 Then
+            If Left$(UCase$(part), Len(p)) = p Then CumplePartida = True: Exit Function
+        End If
+    Next a
+    CumplePartida = False
+End Function
+
+Private Function TieneDesarrollo(ByVal lista As String, ByVal des As String) As Boolean
+    Dim alts() As String, a As Long
+    TieneDesarrollo = False
+    If Len(des) = 0 Or Len(lista) = 0 Then Exit Function
+    alts = Split(lista, ";")
+    For a = LBound(alts) To UBound(alts)
+        If NormTxt(alts(a)) = NormTxt(des) Then TieneDesarrollo = True: Exit Function
+    Next a
+End Function
+
+Private Function ValNum(v As Variant) As Double
+    On Error GoTo malo
+    If IsError(v) Then ValNum = 0: Exit Function
+    If IsNumeric(v) Then ValNum = CDbl(v) Else ValNum = 0
+    Exit Function
+malo:
+    ValNum = 0
+End Function
+
+Private Function ValTxt(v As Variant) As String
+    On Error GoTo malo
+    If IsError(v) Then ValTxt = "": Exit Function
+    If IsEmpty(v) Then ValTxt = "": Exit Function
+    ValTxt = Trim$(CStr(v))
+    Exit Function
+malo:
+    ValTxt = ""
+End Function
+
+Private Function ExisteHoja(ByVal nombre As String) As Boolean
+    Dim ws As Object
+    On Error Resume Next
+    Set ws = ThisWorkbook.Worksheets(nombre)
+    ExisteHoja = Not ws Is Nothing
+    On Error GoTo 0
+End Function
+
+' ============================================================================
+'  Estadistica
+' ============================================================================
+Private Sub Ordenar(a() As Double, ByVal lo As Long, ByVal hi As Long)
+    Dim i As Long, j As Long, p As Double, t As Double
+    i = lo: j = hi
+    p = a((lo + hi) \ 2)
+    Do While i <= j
+        Do While a(i) < p: i = i + 1: Loop
+        Do While a(j) > p: j = j - 1: Loop
+        If i <= j Then
+            t = a(i): a(i) = a(j): a(j) = t
+            i = i + 1: j = j - 1
+        End If
+    Loop
+    If lo < j Then Ordenar a, lo, j
+    If i < hi Then Ordenar a, i, hi
+End Sub
+
+Private Function CopiarIndices(t() As Long, ByVal n As Long) As Variant
+    Dim r() As Long, i As Long
+    ReDim r(1 To n)
+    For i = 1 To n
+        r(i) = t(i)
+    Next i
+    CopiarIndices = r
+End Function
+
+Private Function Mediana(a() As Double, ByVal n As Long) As Double
+    If n <= 0 Then Mediana = 0: Exit Function
+    If n Mod 2 = 1 Then
+        Mediana = a((n + 1) \ 2)
+    Else
+        Mediana = (a(n \ 2) + a(n \ 2 + 1)) / 2
+    End If
+End Function
+
+' Calcula mediana con recorte de atipicos (fuera de [med/k, med*k])
+Private Sub Estadistica(v() As Double, ByVal n As Long, ByRef med As Double, ByRef vmin As Double, ByRef vmax As Double, ByRef nUsados As Long)
+    Dim m0 As Double, i As Long, b() As Double, k As Long
+    med = 0: vmin = 0: vmax = 0: nUsados = 0
+    If n <= 0 Then Exit Sub
+    Ordenar v, 1, n
+    m0 = Mediana(v, n)
+    ReDim b(1 To n)
+    k = 0
+    For i = 1 To n
+        If pRecorte <= 1 Or (v(i) >= m0 / pRecorte And v(i) <= m0 * pRecorte) Then
+            k = k + 1: b(k) = v(i)
+        End If
+    Next i
+    If k = 0 Then k = n: b = v
+    med = Mediana(b, k)
+    vmin = b(1): vmax = b(k): nUsados = k
+End Sub
+
+' ============================================================================
+'  Carga de configuracion y base de precios
+' ============================================================================
+Private Sub LeerParametros()
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(HOJA_CFG)
+    pAnioDestino = CLng(ValNum(ws.Range("C22").Value))
+    pMinDatos = CLng(ValNum(ws.Range("C23").Value))
+    If pMinDatos < 1 Then pMinDatos = 1
+    pExcluirEst = (UCase$(ValTxt(ws.Range("C24").Value)) = "SI")
+    pRecorte = ValNum(ws.Range("C25").Value)
+End Sub
+
+Private Function FactorInflacion(ByVal anio As Long) As Double
+    Dim ws As Worksheet, r As Long
+    Set ws = ThisWorkbook.Worksheets(HOJA_CFG)
+    FactorInflacion = 1
+    For r = 14 To 20
+        If CLng(ValNum(ws.Cells(r, 2).Value)) = anio Then
+            If ValNum(ws.Cells(r, 3).Value) > 0 Then FactorInflacion = ValNum(ws.Cells(r, 3).Value)
+            Exit Function
+        End If
+    Next r
+End Function
+
+Private Sub AgregarFila(ByVal proy As String, ByVal des As String, ByVal part As String, ByVal cod As String, _
+    ByVal descr As String, ByVal uni As String, ByVal pu As Double, ByVal anio As Long, ByVal fac As Double, _
+    ByVal arch As String, ByVal conf As String, ByVal est As Boolean)
+    gN = gN + 1
+    If gN > UBound(gProy) Then
+        ReDim Preserve gProy(1 To gN + 5000): ReDim Preserve gDes(1 To gN + 5000)
+        ReDim Preserve gPart(1 To gN + 5000): ReDim Preserve gCod(1 To gN + 5000)
+        ReDim Preserve gDescO(1 To gN + 5000): ReDim Preserve gDescN(1 To gN + 5000)
+        ReDim Preserve gUniO(1 To gN + 5000): ReDim Preserve gUniN(1 To gN + 5000)
+        ReDim Preserve gPU0(1 To gN + 5000): ReDim Preserve gPU(1 To gN + 5000)
+        ReDim Preserve gAnio(1 To gN + 5000): ReDim Preserve gArch(1 To gN + 5000)
+        ReDim Preserve gConf(1 To gN + 5000): ReDim Preserve gEst(1 To gN + 5000)
+    End If
+    gProy(gN) = proy: gDes(gN) = des: gPart(gN) = part: gCod(gN) = cod
+    gDescO(gN) = descr: gDescN(gN) = NormTxt(descr)
+    gUniO(gN) = uni: gUniN(gN) = NormUni(uni)
+    gPU0(gN) = pu: gPU(gN) = pu * fac: gAnio(gN) = anio
+    gArch(gN) = arch: gConf(gN) = conf: gEst(gN) = est
+End Sub
+
+Public Sub CargarBD()
+    Dim cfg As Worksheet, ws As Worksheet, r As Long, i As Long
+    Dim hoja As String, proy As String, anio As Long, fac As Double
+    Dim cPart As Long, cCod As Long, cDes As Long, cUni As Long, cPU As Long, cDesa As Long, cArch As Long, cConf As Long, fIni As Long, cObs As Long, est As Boolean
+    Dim ult As Long, datos As Variant, maxC As Long, pu As Double, descr As String, cod As String, conf As String
+
+    LeerParametros
+    gN = 0
+    ReDim gProy(1 To 5000): ReDim gDes(1 To 5000): ReDim gPart(1 To 5000): ReDim gCod(1 To 5000)
+    ReDim gDescO(1 To 5000): ReDim gDescN(1 To 5000): ReDim gUniO(1 To 5000): ReDim gUniN(1 To 5000)
+    ReDim gPU0(1 To 5000): ReDim gPU(1 To 5000): ReDim gAnio(1 To 5000): ReDim gArch(1 To 5000): ReDim gConf(1 To 5000): ReDim gEst(1 To 5000)
+
+    Set cfg = ThisWorkbook.Worksheets(HOJA_CFG)
+    r = 5
+    Do While Len(ValTxt(cfg.Cells(r, 2).Value)) > 0
+        If UCase$(ValTxt(cfg.Cells(r, 14).Value)) = "SI" Then
+            hoja = ValTxt(cfg.Cells(r, 2).Value)
+            proy = ValTxt(cfg.Cells(r, 3).Value)
+            anio = CLng(ValNum(cfg.Cells(r, 4).Value))
+            cPart = CLng(ValNum(cfg.Cells(r, 5).Value))
+            cCod = CLng(ValNum(cfg.Cells(r, 6).Value))
+            cDes = CLng(ValNum(cfg.Cells(r, 7).Value))
+            cUni = CLng(ValNum(cfg.Cells(r, 8).Value))
+            cPU = CLng(ValNum(cfg.Cells(r, 9).Value))
+            cDesa = CLng(ValNum(cfg.Cells(r, 10).Value))
+            cArch = CLng(ValNum(cfg.Cells(r, 11).Value))
+            cConf = CLng(ValNum(cfg.Cells(r, 12).Value))
+            fIni = CLng(ValNum(cfg.Cells(r, 13).Value))
+            cObs = CLng(ValNum(cfg.Cells(r, 15).Value))
+            fac = FactorInflacion(anio)
+            If ExisteHoja(hoja) Then
+                Set ws = ThisWorkbook.Worksheets(hoja)
+                ult = ws.Cells(ws.Rows.Count, cDes).End(-4162).Row   ' xlUp
+                maxC = cPart
+                If cCod > maxC Then maxC = cCod
+                If cDes > maxC Then maxC = cDes
+                If cUni > maxC Then maxC = cUni
+                If cPU > maxC Then maxC = cPU
+                If cDesa > maxC Then maxC = cDesa
+                If cArch > maxC Then maxC = cArch
+                If cConf > maxC Then maxC = cConf
+                If cObs > maxC Then maxC = cObs
+                If ult >= fIni Then
+                    datos = ws.Range(ws.Cells(fIni, 1), ws.Cells(ult, maxC)).Value
+                    For i = 1 To ult - fIni + 1
+                        descr = ValTxt(datos(i, cDes))
+                        cod = ValTxt(datos(i, cCod))
+                        pu = ValNum(datos(i, cPU))
+                        If Len(descr) > 0 And Len(cod) > 0 And pu > 0 Then
+                            conf = ""
+                            If cConf > 0 Then conf = ValTxt(datos(i, cConf))
+                            est = False
+                            If cObs > 0 Then est = (InStr(1, UCase$(ValTxt(datos(i, cObs))), "MONTO ASIGNADO", vbBinaryCompare) > 0)
+                            AgregarFila proy, IIf(cDesa > 0, ValTxt(datos(i, IIf(cDesa > 0, cDesa, 1))), ""), _
+                                ValTxt(datos(i, cPart)), cod, descr, ValTxt(datos(i, cUni)), pu, anio, fac, _
+                                IIf(cArch > 0, ValTxt(datos(i, IIf(cArch > 0, cArch, 1))), ""), conf, est
+                        End If
+                    Next i
+                End If
+            End If
+        End If
+        r = r + 1
+    Loop
+End Sub
+
+' ============================================================================
+'  BOTON 1: Parametrico por area
+' ============================================================================
+Public Sub CalcularParametrico()
+    Dim wsA As Worksheet, wsR As Worksheet, wsRes As Worksheet, wsD As Worksheet
+    Dim nA As Long, r As Long, i As Long, j As Long, k As Long, lv As Long
+    Dim filtroProy As String
+    ' agregados por Proyecto|Desarrollo|Tipo
+    Dim agP() As String, agD() As String, agT() As String, agA() As Double, agPer() As Double, agN() As Long, nAg As Long
+    ' recetas
+    Dim rcT() As String, rcC() As String, rcPart() As String, rcInc() As String, rcExc() As String, rcUni() As String
+    Dim rcBase() As String, rcFac() As Double, rcVan() As Double, rcNc() As Long, nRc As Long
+    Dim proy As String, des As String, tipo As String, area As Double, per As Double
+    Dim t0 As Single
+    Dim mIdx() As Long, mStart() As Long, mCnt() As Long, nt As Long
+    Dim filaR As Long, filaD As Long, qty As Double, tot As Double
+    Dim v() As Double, nv As Long, med As Double, mn As Double, mx As Double, nu As Long, origen As String
+    Dim cDes As Long, cProy As Long, cOtros As Long, cSin As Long, ejemplo As String, uniEj As String
+    Dim best As Double, b As Long, filaG As Long, nGr As Long, gIniD() As Long, gFinD() As Long
+    Dim lstP() As String, nLP As Long, lstT() As String, nLT As Long, sel As Long, filtroTipo As String
+    Dim usada As Boolean
+    Dim tipos() As String, nTip As Long, devs() As String, nDev As Long, c0 As Long, f0 As Long, found As Boolean
+
+    t0 = Timer
+    Application.ScreenUpdating = False
+    ' ---- preguntar proyecto y tipo de area ----
+    Set wsA = ThisWorkbook.Worksheets(HOJA_AREAS)
+    ReDim lstP(1 To 50): ReDim lstT(1 To 50)
+    r = 5
+    Do While Len(ValTxt(wsA.Cells(r, 1).Value)) > 0
+        If UCase$(ValTxt(wsA.Cells(r, 8).Value)) = "SI" Then AgregarUnico lstP, nLP, ValTxt(wsA.Cells(r, 1).Value)
+        r = r + 1
+    Loop
+    If nLP = 0 Then
+        Application.ScreenUpdating = True: Application.StatusBar = False
+        MsgBox "La hoja AREAS no tiene espacios con Usar = SI.", vbExclamation
+        Exit Sub
+    End If
+    Application.ScreenUpdating = True
+    sel = ElegirDeLista("Parametrico por area", "Escribe el numero del PROYECTO:", lstP, nLP, False)
+    If sel = 0 Then Application.StatusBar = False: Exit Sub
+    filtroProy = lstP(sel)
+    r = 5
+    Do While Len(ValTxt(wsA.Cells(r, 1).Value)) > 0
+        If UCase$(ValTxt(wsA.Cells(r, 8).Value)) = "SI" And ValTxt(wsA.Cells(r, 1).Value) = filtroProy Then AgregarUnico lstT, nLT, ValTxt(wsA.Cells(r, 5).Value)
+        r = r + 1
+    Loop
+    sel = ElegirDeLista("Parametrico por area", "Proyecto: " & filtroProy & vbCrLf & "Numero del TIPO DE AREA:", lstT, nLT, True)
+    If sel = 0 Then Application.StatusBar = False: Exit Sub
+    If sel > 0 Then filtroTipo = lstT(sel) Else filtroTipo = ""
+    Application.ScreenUpdating = False
+    Application.StatusBar = "Cargando base de precios..."
+    CargarBD
+
+    ' ---- leer AREAS ----
+    nAg = 0
+    ReDim agP(1 To 500): ReDim agD(1 To 500): ReDim agT(1 To 500): ReDim agA(1 To 500): ReDim agPer(1 To 500): ReDim agN(1 To 500)
+    r = 5
+    Do While Len(ValTxt(wsA.Cells(r, 1).Value)) > 0
+        proy = ValTxt(wsA.Cells(r, 1).Value)
+        des = ValTxt(wsA.Cells(r, 2).Value)
+        tipo = ValTxt(wsA.Cells(r, 5).Value)
+        area = ValNum(wsA.Cells(r, 6).Value)
+        per = ValNum(wsA.Cells(r, 7).Value)
+        If UCase$(ValTxt(wsA.Cells(r, 8).Value)) = "SI" And area > 0 And Len(tipo) > 0 _
+           And proy = filtroProy And (filtroTipo = "" Or tipo = filtroTipo) Then
+            k = 0
+            For i = 1 To nAg
+                If agP(i) = proy And agD(i) = des And agT(i) = tipo Then k = i: Exit For
+            Next i
+            If k = 0 Then
+                nAg = nAg + 1: k = nAg
+                If nAg > UBound(agP) Then
+                    ReDim Preserve agP(1 To nAg + 500): ReDim Preserve agD(1 To nAg + 500): ReDim Preserve agT(1 To nAg + 500)
+                    ReDim Preserve agA(1 To nAg + 500): ReDim Preserve agPer(1 To nAg + 500): ReDim Preserve agN(1 To nAg + 500)
+                End If
+                agP(k) = proy: agD(k) = des: agT(k) = tipo
+            End If
+            agA(k) = agA(k) + area
+            agPer(k) = agPer(k) + per
+            agN(k) = agN(k) + 1
+        End If
+        r = r + 1
+    Loop
+    If nAg = 0 Then
+        Application.ScreenUpdating = True: Application.StatusBar = False
+        MsgBox "No hay espacios con Usar = SI para " & filtroProy & IIf(filtroTipo <> "", " / " & filtroTipo, "") & ".", vbExclamation
+        Exit Sub
+    End If
+
+    ' ---- leer RECETAS ----
+    Set wsR = ThisWorkbook.Worksheets(HOJA_REC)
+    nRc = 0
+    ReDim rcT(1 To 300): ReDim rcC(1 To 300): ReDim rcPart(1 To 300): ReDim rcInc(1 To 300): ReDim rcExc(1 To 300)
+    ReDim rcUni(1 To 300): ReDim rcBase(1 To 300): ReDim rcFac(1 To 300): ReDim rcVan(1 To 300): ReDim rcNc(1 To 300)
+    r = 5
+    Do While Len(ValTxt(wsR.Cells(r, 1).Value)) > 0 And nRc < 300
+        If ValNum(wsR.Cells(r, 8).Value) > 0 Then
+            nRc = nRc + 1
+            rcT(nRc) = ValTxt(wsR.Cells(r, 1).Value)
+            rcC(nRc) = ValTxt(wsR.Cells(r, 2).Value)
+            rcPart(nRc) = ValTxt(wsR.Cells(r, 3).Value)
+            rcInc(nRc) = NormTxt(ValTxt(wsR.Cells(r, 4).Value))
+            rcExc(nRc) = NormTxt(ValTxt(wsR.Cells(r, 5).Value))
+            rcUni(nRc) = ValTxt(wsR.Cells(r, 6).Value)
+            rcBase(nRc) = NormTxt(ValTxt(wsR.Cells(r, 7).Value))
+            rcFac(nRc) = ValNum(wsR.Cells(r, 8).Value)
+            rcVan(nRc) = ValNum(wsR.Cells(r, 9).Value)
+            rcNc(nRc) = CLng(ValNum(wsR.Cells(r, 10).Value))
+        End If
+        r = r + 1
+    Loop
+
+    ' ---- precalcular coincidencias por componente ----
+    Application.StatusBar = "Buscando conceptos de cada componente..."
+    ReDim mIdx(1 To 1000): ReDim mStart(1 To IIf(nRc > 0, nRc, 1)): ReDim mCnt(1 To IIf(nRc > 0, nRc, 1))
+    nt = 0
+    For j = 1 To nRc
+        mStart(j) = nt + 1: mCnt(j) = 0
+        usada = False
+        For k = 1 To nAg
+            If NormTxt(rcT(j)) = NormTxt(agT(k)) Then usada = True: Exit For
+        Next k
+        If usada Then
+        For i = 1 To gN
+            If CumpleUnidad(gUniN(i), rcUni(j)) And Not (pExcluirEst And gEst(i)) Then
+                If CumplePartida(gPart(i), rcPart(j)) Then
+                    If CumpleClaves(Recorta(gDescN(i), rcNc(j)), rcInc(j), "") And CumpleClaves(gDescN(i), "", rcExc(j)) Then
+                        nt = nt + 1
+                        If nt > UBound(mIdx) Then
+                            ReDim Preserve mIdx(1 To nt * 2)
+                        End If
+                        mIdx(nt) = i
+                        mCnt(j) = mCnt(j) + 1
+                    End If
+                End If
+            End If
+        Next i
+        End If
+    Next j
+
+    ' ---- preparar hojas de salida ----
+    Set wsRes = NuevaHojaEnLibroNuevo("Resultado")
+    Set wsD = wsRes.Parent.Worksheets.Add(After:=wsRes)
+    wsD.Name = "Detalle"
+    EncabezadoSalida wsRes, "PARAMETRICO " & filtroProy & " - " & IIf(filtroTipo = "", "todas las areas", filtroTipo) & " (pesos de " & pAnioDestino & ", con IVA segun la fuente)", _
+        Array("Proyecto", "Desarrollo", "Tipo de area", "m2 medidos", "Num. espacios", "Costo por m2", "Costo total estimado", _
+              "Componentes con dato del desarrollo", "Componentes con dato del proyecto", "Componentes con dato de otros proyectos", "Componentes sin dato")
+    EncabezadoSalida wsD, "DETALLE POR COMPONENTE - " & filtroProy & " - " & IIf(filtroTipo = "", "todas las areas", filtroTipo), _
+        Array("Proyecto", "Desarrollo", "Tipo de area", "Componente", "Base de cantidad", "Factor", "Cantidad por m2 de area", _
+              "P.U. mediana (actualizado)", "Num. precios usados", "Origen del precio", "P.U. minimo", "P.U. maximo", "Importe por m2 de area", "Ejemplo de concepto usado", "Unidad", _
+              "Cantidad total (editable)", "m2 del area", "Importe total")
+
+    filaR = 5: filaD = 5
+    nGr = 0: ReDim gIniD(1 To 50): ReDim gFinD(1 To 50)
+    For k = 1 To nAg
+        Application.StatusBar = "Calculando " & agD(k) & " - " & agT(k) & " (" & k & " de " & nAg & ")"
+        tot = 0: cDes = 0: cProy = 0: cOtros = 0: cSin = 0
+        filaG = filaD
+        wsD.Cells(filaG, 1).Value = agP(k): wsD.Cells(filaG, 2).Value = agD(k): wsD.Cells(filaG, 3).Value = agT(k)
+        wsD.Cells(filaG, 4).Value = "SUBTOTAL " & UCase$(agT(k)) & " - " & agD(k)
+        With wsD.Range(wsD.Cells(filaG, 1), wsD.Cells(filaG, 18))
+            .Interior.Color = RGB(217, 217, 217): .Font.Bold = True
+        End With
+        wsD.Cells(filaG, 17).Formula = "=Resultado!$D$" & filaR
+        filaD = filaD + 1
+        For j = 1 To nRc
+            If NormTxt(rcT(j)) = NormTxt(agT(k)) Then
+                ' cantidad por m2 de area
+                Select Case rcBase(j)
+                    Case "M2 DE PISO": qty = rcFac(j)
+                    Case "M2 DE MURO": qty = rcFac(j) * (1 - rcVan(j)) * agPer(k) / agA(k)
+                    Case "ML DE PERIMETRO": qty = rcFac(j) * agPer(k) / agA(k)
+                    Case "PZAS POR ESPACIO": qty = rcFac(j) * agN(k) / agA(k)
+                    Case "PZAS POR M2": qty = rcFac(j)
+                    Case Else: qty = rcFac(j)
+                End Select
+                med = 0: nu = 0: origen = "Sin dato": ejemplo = "": uniEj = ""
+                If mCnt(j) > 0 Then
+                    For lv = 1 To 3
+                        ReDim v(1 To mCnt(j)): nv = 0
+                        For i = mStart(j) To mStart(j) + mCnt(j) - 1
+                            Select Case lv
+                                Case 1
+                                    If gProy(mIdx(i)) = agP(k) And TieneDesarrollo(gDes(mIdx(i)), agD(k)) Then nv = nv + 1: v(nv) = gPU(mIdx(i))
+                                Case 2
+                                    If gProy(mIdx(i)) = agP(k) Then nv = nv + 1: v(nv) = gPU(mIdx(i))
+                                Case 3
+                                    nv = nv + 1: v(nv) = gPU(mIdx(i))
+                            End Select
+                        Next i
+                        If nv >= pMinDatos Then
+                            Estadistica v, nv, med, mn, mx, nu
+                            origen = Choose(lv, "Desarrollo", "Proyecto (otros desarrollos)", "Otros proyectos")
+                            ' ejemplo: concepto mas cercano a la mediana dentro del nivel
+                            best = -1
+                            For i = mStart(j) To mStart(j) + mCnt(j) - 1
+                                If (lv = 3) Or (lv = 2 And gProy(mIdx(i)) = agP(k)) Or (lv = 1 And gProy(mIdx(i)) = agP(k) And TieneDesarrollo(gDes(mIdx(i)), agD(k))) Then
+                                    If best < 0 Or Abs(gPU(mIdx(i)) - med) < best Then best = Abs(gPU(mIdx(i)) - med): b = mIdx(i)
+                                End If
+                            Next i
+                            If best >= 0 Then ejemplo = gProy(b) & " | " & Left$(gDescO(b), 180): uniEj = gUniO(b)
+                            Exit For
+                        End If
+                    Next lv
+                End If
+                Select Case origen
+                    Case "Desarrollo": cDes = cDes + 1
+                    Case "Proyecto (otros desarrollos)": cProy = cProy + 1
+                    Case "Otros proyectos": cOtros = cOtros + 1
+                    Case Else: cSin = cSin + 1
+                End Select
+                tot = tot + qty * med
+                wsD.Cells(filaD, 1).Value = agP(k): wsD.Cells(filaD, 2).Value = agD(k): wsD.Cells(filaD, 3).Value = agT(k)
+                wsD.Cells(filaD, 4).Value = rcC(j)
+                wsD.Cells(filaD, 5).Value = ValTxt(BaseTexto(rcBase(j)))
+                wsD.Cells(filaD, 6).Value = rcFac(j)
+                ' la cantidad total es editable; la cantidad por m2 y los importes se recalculan solos
+                wsD.Cells(filaD, 16).Value = qty * agA(k)
+                wsD.Cells(filaD, 17).Formula = "=Resultado!$D$" & filaR
+                wsD.Cells(filaD, 7).Formula = "=IF(Q" & filaD & ">0,P" & filaD & "/Q" & filaD & ",0)"
+                wsD.Cells(filaD, 8).Value = med: wsD.Cells(filaD, 9).Value = nu: wsD.Cells(filaD, 10).Value = origen
+                If nu > 0 Then wsD.Cells(filaD, 11).Value = mn: wsD.Cells(filaD, 12).Value = mx
+                wsD.Cells(filaD, 13).Formula = "=G" & filaD & "*H" & filaD
+                wsD.Cells(filaD, 18).Formula = "=P" & filaD & "*H" & filaD
+                wsD.Cells(filaD, 14).Value = ejemplo
+                wsD.Cells(filaD, 15).Value = uniEj
+                filaD = filaD + 1
+            End If
+        Next j
+        nGr = nGr + 1
+        If nGr > UBound(gIniD) Then
+            ReDim Preserve gIniD(1 To nGr + 50): ReDim Preserve gFinD(1 To nGr + 50)
+        End If
+        gIniD(nGr) = filaG + 1: gFinD(nGr) = filaD - 1
+        If filaD - 1 > filaG Then
+            wsD.Cells(filaG, 13).Formula = "=SUM(M" & (filaG + 1) & ":M" & (filaD - 1) & ")"
+            wsD.Cells(filaG, 18).Formula = "=SUM(R" & (filaG + 1) & ":R" & (filaD - 1) & ")"
+        Else
+            wsD.Cells(filaG, 13).Value = 0: wsD.Cells(filaG, 18).Value = 0
+        End If
+        wsRes.Cells(filaR, 1).Value = agP(k): wsRes.Cells(filaR, 2).Value = agD(k): wsRes.Cells(filaR, 3).Value = agT(k)
+        wsRes.Cells(filaR, 4).Value = agA(k): wsRes.Cells(filaR, 5).Value = agN(k)
+        wsRes.Cells(filaR, 6).Formula = "=Detalle!$M$" & filaG
+        wsRes.Cells(filaR, 7).Formula = "=Detalle!$R$" & filaG
+        wsRes.Cells(filaR, 8).Value = cDes: wsRes.Cells(filaR, 9).Value = cProy: wsRes.Cells(filaR, 10).Value = cOtros: wsRes.Cells(filaR, 11).Value = cSin
+        filaR = filaR + 1
+    Next k
+
+    ' ---- matriz resumen (tipo de area x desarrollo) ----
+    ReDim tipos(1 To 50): ReDim devs(1 To 200)
+    For k = 1 To nAg
+        found = False
+        For i = 1 To nTip
+            If tipos(i) = agT(k) Then found = True: Exit For
+        Next i
+        If Not found Then nTip = nTip + 1: tipos(nTip) = agT(k)
+        found = False
+        For i = 1 To nDev
+            If devs(i) = agP(k) & " | " & agD(k) Then found = True: Exit For
+        Next i
+        If Not found Then nDev = nDev + 1: devs(nDev) = agP(k) & " | " & agD(k)
+    Next k
+    f0 = filaR + 3
+    wsRes.Cells(f0 - 1, 1).Value = "MATRIZ: COSTO POR M2 DE CADA TIPO DE AREA, POR PROYECTO Y DESARROLLO"
+    wsRes.Cells(f0 - 1, 1).Font.Bold = True
+    wsRes.Range(wsRes.Cells(f0 - 1, 1), wsRes.Cells(f0 - 1, 1 + nTip)).Interior.Color = RGB(217, 217, 217)
+    wsRes.Cells(f0, 1).Value = "Proyecto | Desarrollo"
+    For i = 1 To nTip
+        wsRes.Cells(f0, 1 + i).Value = tipos(i)
+    Next i
+    For j = 1 To nDev
+        wsRes.Cells(f0 + j, 1).Value = devs(j)
+        For k = 1 To nAg
+            If agP(k) & " | " & agD(k) = devs(j) Then
+                For i = 1 To nTip
+                    If tipos(i) = agT(k) Then wsRes.Cells(f0 + j, 1 + i).Formula = "=F" & (4 + k)
+                Next i
+            End If
+        Next k
+    Next j
+    With wsRes.Range(wsRes.Cells(f0, 1), wsRes.Cells(f0, 1 + nTip))
+        .Font.Bold = True: .Interior.Color = RGB(0, 0, 0): .Font.Color = RGB(255, 255, 255): .WrapText = True
+    End With
+    wsRes.Range(wsRes.Cells(f0 + 1, 2), wsRes.Cells(f0 + nDev, 1 + nTip)).NumberFormat = "$#,##0"
+    With wsRes.Range(wsRes.Cells(f0 + 1, 1), wsRes.Cells(f0 + nDev, 1))
+        .Interior.Color = RGB(217, 217, 217): .Font.Bold = True
+    End With
+
+    ' formatos
+    wsRes.Range(wsRes.Cells(5, 4), wsRes.Cells(filaR, 4)).NumberFormat = "#,##0.00"
+    wsRes.Range(wsRes.Cells(5, 6), wsRes.Cells(filaR, 7)).NumberFormat = "$#,##0"
+    wsD.Range(wsD.Cells(5, 6), wsD.Cells(filaD, 7)).NumberFormat = "#,##0.000"
+    wsD.Range(wsD.Cells(5, 8), wsD.Cells(filaD, 8)).NumberFormat = "$#,##0.00"
+    wsD.Range(wsD.Cells(5, 11), wsD.Cells(filaD, 13)).NumberFormat = "$#,##0.00"
+    wsD.Range(wsD.Cells(5, 16), wsD.Cells(filaD, 17)).NumberFormat = "#,##0.00"
+    wsD.Range(wsD.Cells(5, 18), wsD.Cells(filaD, 18)).NumberFormat = "$#,##0.00"
+    AjustarColumnas wsRes, Array(16, 16, 22, 12, 10, 14, 18, 14, 14, 14, 12)
+    AjustarColumnas wsD, Array(14, 14, 20, 34, 16, 8, 12, 14, 10, 22, 12, 12, 14, 70, 8, 14, 10, 16)
+    wsRes.Range("A3").Value = "Las cantidades se editan en la hoja Detalle (columna P) y los precios en la columna H; este resumen se actualiza solo."
+    wsRes.Range("A3").Font.Italic = True
+    wsD.Range("A3").Value = "Edita la Cantidad total (col. P) o el P.U. (col. H): se recalculan la cantidad por m2, los importes, el subtotal gris y el resumen. Usa los botones + / - de la izquierda para abrir o cerrar cada grupo."
+    wsD.Range("A3").Font.Italic = True
+    AgruparDetalle wsD, gIniD, gFinD, nGr
+    Application.StatusBar = False
+    Application.ScreenUpdating = True
+    wsRes.Parent.Activate
+    wsRes.Activate
+    MsgBox "Parametrico calculado: " & nAg & " combinaciones desarrollo/tipo de area (" & Format(Timer - t0, "0.0") & " s)." & vbCrLf & _
+           "Se abrio en un archivo nuevo (hojas Resultado y Detalle); guardalo con el nombre que quieras.", vbInformation
+End Sub
+
+Private Function BaseTexto(ByVal b As String) As String
+    Select Case b
+        Case "M2 DE PISO": BaseTexto = "m2 de piso"
+        Case "M2 DE MURO": BaseTexto = "m2 de muro"
+        Case "ML DE PERIMETRO": BaseTexto = "ml de perimetro"
+        Case "PZAS POR ESPACIO": BaseTexto = "pzas por espacio"
+        Case "PZAS POR M2": BaseTexto = "pzas por m2"
+        Case Else: BaseTexto = b
+    End Select
+End Function
+
+' fraccion de conceptos que tiene el valor mas frecuente
+Private Function ParteMayor(v() As String, ByVal n As Long) As Double
+    Dim u() As String, c() As Long, nu As Long, i As Long, k As Long, mx As Long, hallado As Boolean
+    ReDim u(1 To n): ReDim c(1 To n)
+    For i = 1 To n
+        hallado = False
+        For k = 1 To nu
+            If u(k) = v(i) Then c(k) = c(k) + 1: hallado = True: Exit For
+        Next k
+        If Not hallado Then
+            nu = nu + 1: u(nu) = v(i): c(nu) = 1
+        End If
+    Next i
+    For k = 1 To nu
+        If c(k) > mx And u(k) <> "Otros" And Left$(u(k), 4) <> "Sin " And Left$(u(k), 13) <> "Pieza / placa" Then mx = c(k)
+    Next k
+    If n > 0 Then ParteMayor = mx / n
+End Function
+
+' texto de orden de un grupo: mas conceptos primero; "Otros", "Sin ...", "Pieza / placa (uso no indicado)" al final
+Private Function RangoTxt(ByVal lab As String, ByVal c As Long) As String
+    If lab = "Otros" Or Left$(lab, 4) = "Sin " Or Left$(lab, 13) = "Pieza / placa" Then c = 0
+    RangoTxt = Format(99999 - c, "00000")
+End Function
+
+' agrupadores del archivo de Precio por concepto (listado y resumen por clasificacion), cerrados al inicio
+Private Sub AgruparPC(wo As Worksheet, ByVal nH As Long, hL() As Long, hS() As Long, hE() As Long, ByVal f1 As Long, ByVal fC As Long)
+    Dim a As Long, b As Long, r1 As Long, r2 As Long
+    On Error Resume Next
+    wo.Outline.SummaryRow = 0          ' xlAbove: el encabezado queda arriba de su grupo
+    For a = 1 To nH
+        r1 = f1 + hS(a) + 1: r2 = f1 + hE(a)
+        If r2 >= r1 Then wo.Rows(r1 & ":" & r2).Group
+    Next a
+    For a = 1 To nH
+        If hL(a) < 3 Then
+            b = a + 1
+            Do While b <= nH
+                If hL(b) <= hL(a) Then Exit Do
+                b = b + 1
+            Loop
+            r1 = fC + 1 + a + 1: r2 = fC + 1 + b - 1
+            If r2 >= r1 Then wo.Rows(r1 & ":" & r2).Group
+        End If
+    Next a
+    wo.Outline.ShowLevels RowLevels:=1
+    ' por si acaso: ocultar explicitamente todo lo que queda dentro de un grupo de nivel 1
+    For a = 1 To nH
+        If hL(a) = 1 Then
+            r1 = f1 + hS(a) + 1: r2 = f1 + hE(a)
+            If r2 >= r1 Then wo.Rows(r1 & ":" & r2).Hidden = True
+            b = a + 1
+            Do While b <= nH
+                If hL(b) <= 1 Then Exit Do
+                b = b + 1
+            Loop
+            r1 = fC + 1 + a + 1: r2 = fC + 1 + b - 1
+            If r2 >= r1 Then wo.Rows(r1 & ":" & r2).Hidden = True
+        End If
+    Next a
+    On Error GoTo 0
+End Sub
+
+' agrupadores del Detalle del parametrico: componentes debajo de su subtotal gris, cerrados al inicio
+Private Sub AgruparDetalle(wsD As Worksheet, gIni() As Long, gFin() As Long, ByVal n As Long)
+    Dim a As Long
+    On Error Resume Next
+    wsD.Outline.SummaryRow = 0
+    For a = 1 To n
+        If gFin(a) >= gIni(a) Then wsD.Rows(gIni(a) & ":" & gFin(a)).Group
+    Next a
+    wsD.Outline.ShowLevels RowLevels:=1
+    For a = 1 To n
+        If gFin(a) >= gIni(a) Then wsD.Rows(gIni(a) & ":" & gFin(a)).Hidden = True
+    Next a
+    On Error GoTo 0
+End Sub
+
+Private Function NuevaHojaEnLibroNuevo(ByVal nombre As String) As Worksheet
+    Dim wbN As Workbook
+    Set wbN = Workbooks.Add(-4167)   ' xlWBATWorksheet: libro con una sola hoja
+    wbN.Worksheets(1).Name = nombre
+    Set NuevaHojaEnLibroNuevo = wbN.Worksheets(1)
+End Function
+
+' Muestra una lista numerada y regresa el numero elegido (0 = cancelar, -1 = opcion "todas")
+' Regresa el numero con que empieza el texto ("1", " 1.-", "1 - BANO" -> 1); -1 si no hay numero
+Private Function NumeroInicial(ByVal t As String) As Long
+    Dim i As Long, c As String, num As String
+    t = Trim$(t)
+    For i = 1 To Len(t)
+        c = Mid$(t, i, 1)
+        If c >= "0" And c <= "9" Then
+            num = num & c
+        Else
+            Exit For
+        End If
+    Next i
+    If Len(num) = 0 Or Len(num) > 4 Then
+        NumeroInicial = -1
+    Else
+        NumeroInicial = CLng(num)
+    End If
+End Function
+
+Private Function ElegirDeLista(ByVal titulo As String, ByVal pregunta As String, lista() As String, ByVal n As Long, ByVal conTodas As Boolean) As Long
+    Dim msg As String, i As Long, resp As Variant, v As Long
+    msg = pregunta & vbCrLf & vbCrLf
+    If conTodas Then msg = msg & "   0  -  TODAS" & vbCrLf
+    For i = 1 To n
+        msg = msg & "   " & i & "  -  " & lista(i) & vbCrLf
+    Next i
+    ElegirDeLista = 0
+    ' VBA.InputBox admite textos largos (Application.InputBox falla con mas de 255 caracteres: error 2015)
+    resp = VBA.InputBox(msg, titulo, IIf(conTodas, "0", "1"))
+    If Len(Trim$(CStr(resp))) = 0 Then Exit Function   ' Cancelar
+    v = NumeroInicial(CStr(resp))
+    If v = 0 And conTodas Then
+        ElegirDeLista = -1
+    ElseIf v >= 1 And v <= n Then
+        ElegirDeLista = v
+    Else
+        MsgBox "Opcion no valida: " & CStr(resp) & vbCrLf & "Escribe solo el numero de la lista.", vbExclamation
+    End If
+End Function
+
+Private Sub AgregarUnico(lista() As String, n As Long, ByVal v As String)
+    Dim i As Long
+    If Len(v) = 0 Then Exit Sub
+    For i = 1 To n
+        If lista(i) = v Then Exit Sub
+    Next i
+    n = n + 1
+    If n > UBound(lista) Then
+        ReDim Preserve lista(1 To n + 50)
+    End If
+    lista(n) = v
+End Sub
+
+Private Function PrepararHoja(ByVal nombre As String) As Worksheet
+    Dim ws As Worksheet
+    If ExisteHoja(nombre) Then
+        Set ws = ThisWorkbook.Worksheets(nombre)
+        ws.Cells.Clear
+    Else
+        Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+        ws.Name = nombre
+    End If
+    Set PrepararHoja = ws
+End Function
+
+Private Sub EncabezadoSalida(ws As Worksheet, ByVal titulo As String, enc As Variant)
+    Dim i As Long
+    ws.Range("A1").Value = titulo
+    ws.Range("A1").Font.Bold = True
+    ws.Range("A1").Font.Size = 14
+    ws.Range("A2").Value = "Generado: " & Format(Now, "dd/mm/yyyy hh:nn")
+    For i = LBound(enc) To UBound(enc)
+        ws.Cells(4, 1 + i - LBound(enc)).Value = enc(i)
+    Next i
+    With ws.Range(ws.Cells(4, 1), ws.Cells(4, 1 + UBound(enc) - LBound(enc)))
+        .Font.Bold = True
+        .Interior.Color = RGB(0, 0, 0)
+        .Font.Color = RGB(255, 255, 255)
+        .WrapText = True
+    End With
+End Sub
+
+Private Sub AjustarColumnas(ws As Worksheet, anchos As Variant)
+    Dim i As Long
+    For i = LBound(anchos) To UBound(anchos)
+        ws.Columns(1 + i - LBound(anchos)).ColumnWidth = anchos(i)
+    Next i
+End Sub
+
+' ============================================================================
+'  BOTON 2: Precio y costo por m2 de un concepto especifico
+' ============================================================================
+Public Sub PrecioConcepto()
+    Dim ws As Worksheet, wo As Worksheet, incl As String, excl As String, unis As String, fProy As String, fProyN As String, cantM2 As Double
+    Dim i As Long, f As Long, nMatch As Long
+    Dim kP() As String, kN() As Long, nk As Long, k As Long, j As Long, found As Boolean
+    Dim v() As Double, nv As Long, med As Double, mn As Double, mx As Double, nu As Long
+
+    Set ws = ThisWorkbook.Worksheets(HOJA_PC)
+    incl = NormTxt(ValTxt(ws.Range("C4").Value))
+    excl = NormTxt(ValTxt(ws.Range("C5").Value))
+    unis = ValTxt(ws.Range("C6").Value)
+    fProy = ValTxt(ws.Range("C7").Value)
+    fProyN = NormTxt(fProy)
+    cantM2 = ValNum(ws.Range("C8").Value)
+    Dim nCar As Long
+    nCar = CLng(ValNum(ws.Range("C9").Value))
+    If Len(incl) = 0 Then
+        MsgBox "Escribe al menos una palabra clave en la celda C4.", vbExclamation
+        Exit Sub
+    End If
+    Application.ScreenUpdating = False
+    CargarBD
+
+    ' resumen por proyecto / desarrollo
+    ReDim kP(1 To 500): ReDim kN(1 To 500)
+    Dim sel() As Long, ns As Long
+    ReDim sel(1 To 1): ns = 0
+    For i = 1 To gN
+        If fProy = "" Or NormTxt(gProy(i)) = fProyN Then
+            If CumpleUnidad(gUniN(i), unis) Then
+                If CumpleClaves(Recorta(gDescN(i), nCar), incl, "") And CumpleClaves(gDescN(i), "", excl) Then
+                    ns = ns + 1
+                    If ns > UBound(sel) Then
+                        ReDim Preserve sel(1 To ns * 2)
+                    End If
+                    sel(ns) = i
+                End If
+            End If
+        End If
+    Next i
+
+    If ns = 0 Then
+        Application.ScreenUpdating = True
+        MsgBox "No se encontraron conceptos con esas palabras clave.", vbInformation
+        Exit Sub
+    End If
+    Set wo = NuevaHojaEnLibroNuevo("Precio concepto")
+    wo.Range("A1").Value = "PRECIO Y COSTO POR M2 DE UN CONCEPTO"
+    wo.Range("A1").Font.Bold = True: wo.Range("A1").Font.Size = 14
+    wo.Range("A2").Value = "Generado: " & Format(Now, "dd/mm/yyyy hh:nn") & "  -  Fuente: " & ThisWorkbook.Name
+    wo.Range("A4").Value = "Palabras clave": wo.Range("B4").Value = ValTxt(ws.Range("C4").Value)
+    wo.Range("A5").Value = "Excluir": wo.Range("B5").Value = ValTxt(ws.Range("C5").Value)
+    wo.Range("A6").Value = "Unidades": wo.Range("B6").Value = IIf(unis = "", "(todas)", unis)
+    wo.Range("A7").Value = "Proyecto": wo.Range("B7").Value = IIf(fProy = "", "(todos)", fProy)
+    wo.Range("A8").Value = "Cantidad por m2": wo.Range("B8").Value = IIf(cantM2 > 0, cantM2, "-")
+    wo.Range("A9").Value = "Caracteres revisados": wo.Range("B9").Value = nCar
+    wo.Range("A4:A9").Font.Bold = True
+    wo.Range("A4:A9").Interior.Color = RGB(217, 217, 217)
+    wo.Range("A12").Value = "RESUMEN POR PROYECTO Y DESARROLLO (precios actualizados a " & pAnioDestino & "; se recalcula al editar el listado de abajo)"
+    wo.Range("A12").Font.Bold = True
+    wo.Range("A12:K12").Interior.Color = RGB(217, 217, 217)
+    If cantM2 > 0 Then wo.Range("B8").Value = cantM2 Else wo.Range("B8").Value = "-"
+    Dim enc As Variant
+    enc = Array("Proyecto", "Desarrollo", "Num. precios", "P.U. mediana", "P.U. minimo", "P.U. maximo", "Unidad mas comun", _
+                "Costo por m2 de area (P.U. x cantidad por m2 de B8)", "De ellos, montos estimados", "Cantidad total", "Importe total")
+    For j = 0 To UBound(enc)
+        wo.Cells(13, 1 + j).Value = enc(j)
+    Next j
+    With wo.Range("A13:K13")
+        .Font.Bold = True: .Interior.Color = RGB(0, 0, 0): .Font.Color = RGB(255, 255, 255): .WrapText = True
+    End With
+
+    ' llaves proyecto|desarrollo (cada desarrollo de la lista separada por ;)
+    Dim desList() As String, d As Long, key As String, uMaxK() As String
+    nk = 0
+    For i = 1 To ns
+        If Len(gDes(sel(i))) = 0 Then
+            desList = Split("(sin desarrollo)", ";")
+        Else
+            desList = Split(gDes(sel(i)), ";")
+        End If
+        For d = LBound(desList) To UBound(desList)
+            key = gProy(sel(i)) & "|" & Trim$(desList(d))
+            found = False
+            For k = 1 To nk
+                If kP(k) = key Then found = True: Exit For
+            Next k
+            If Not found Then
+                nk = nk + 1
+                If nk > UBound(kP) Then
+                    ReDim Preserve kP(1 To nk + 500): ReDim Preserve kN(1 To nk + 500)
+                End If
+                kP(nk) = key
+            End If
+        Next d
+    Next i
+
+    ' ---- clasificacion de los conceptos encontrados ----
+    Dim cE() As String, cM() As String, cV() As String, cMe() As String, l1() As String, l2() As String, l3() As String
+    Dim sk() As String, ix() As Long, modo As Long, shE As Double, shM As Double, p As Long, q As Long
+    Dim nList As Long, sel2() As Long, e1() As String, e2() As String, e3() As String, eE() As String, eM() As String, eV() As String
+    LeerReglasClas
+    ReDim cE(1 To ns): ReDim cM(1 To ns): ReDim cV(1 To ns): ReDim cMe(1 To ns)
+    For i = 1 To ns
+        ClasificarConcepto gDescO(sel(i)), cE(i), cM(i), cV(i), cMe(i)
+    Next i
+    shE = ParteMayor(cE, ns): shM = ParteMayor(cM, ns)
+    If shM >= 0.6 Then
+        modo = 1                        ' p.ej. MARMOL: elemento > medida
+    ElseIf shE >= 0.6 Then
+        modo = 2                        ' p.ej. CABLE: material/tipo > variedad > medida
+    Else
+        modo = 3                        ' mezcla: elemento > material > medida
+    End If
+    ReDim l1(1 To ns): ReDim l2(1 To ns): ReDim l3(1 To ns)
+    For i = 1 To ns
+        If modo = 1 Then
+            l1(i) = cE(i): l2(i) = "Sin nivel"     ' p.ej. MARMOL: elemento > medida (la variedad va en su columna)
+        ElseIf modo = 2 Then
+            l1(i) = cM(i): l2(i) = cE(i)
+        Else
+            l1(i) = cE(i): l2(i) = cM(i)
+        End If
+        l3(i) = cMe(i)
+    Next i
+    ' orden: grupos con mas conceptos primero; "Otros" / "Sin ..." al final; dentro, por precio
+    Dim c1() As Long, c2() As Long, c3() As Long, ini1 As Long, ini2 As Long, ini3 As Long, jj As Long
+    ReDim sk(1 To ns): ReDim ix(1 To ns): ReDim c1(1 To ns): ReDim c2(1 To ns): ReDim c3(1 To ns)
+    For i = 1 To ns
+        sk(i) = l1(i) & Chr(1) & l2(i) & Chr(1) & l3(i): ix(i) = i
+    Next i
+    OrdenarTxt sk, ix, 1, ns
+    ini1 = 1: ini2 = 1: ini3 = 1
+    For i = 2 To ns + 1
+        If i > ns Then
+            q = 7
+        Else
+            q = 0
+            If l1(ix(i)) <> l1(ix(i - 1)) Then
+                q = 7
+            ElseIf l2(ix(i)) <> l2(ix(i - 1)) Then
+                q = 3
+            ElseIf l3(ix(i)) <> l3(ix(i - 1)) Then
+                q = 1
+            End If
+        End If
+        If q >= 1 Then
+            For jj = ini3 To i - 1
+                c3(ix(jj)) = i - ini3
+            Next jj
+            ini3 = i
+        End If
+        If q >= 3 Then
+            For jj = ini2 To i - 1
+                c2(ix(jj)) = i - ini2
+            Next jj
+            ini2 = i
+        End If
+        If q >= 7 Then
+            For jj = ini1 To i - 1
+                c1(ix(jj)) = i - ini1
+            Next jj
+            ini1 = i
+        End If
+    Next i
+    For i = 1 To ns
+        sk(i) = RangoTxt(l1(i), c1(i)) & "|" & l1(i) & Chr(1) & RangoTxt(l2(i), c2(i)) & "|" & l2(i) & Chr(1) & _
+                RangoTxt(l3(i), c3(i)) & "|" & l3(i) & Chr(1) & Format(gPU(sel(i)), "000000000000.00")
+        ix(i) = i
+    Next i
+    OrdenarTxt sk, ix, 1, ns
+    nList = ns: If nList > 3000 Then nList = 3000
+    ReDim sel2(1 To ns): ReDim e1(1 To ns): ReDim e2(1 To ns): ReDim e3(1 To ns): ReDim eE(1 To ns): ReDim eM(1 To ns): ReDim eV(1 To ns)
+    For i = 1 To ns
+        sel2(i) = sel(ix(i)): e1(i) = l1(ix(i)): e2(i) = l2(ix(i)): e3(i) = l3(ix(i))
+        eE(i) = cE(ix(i)): eM(i) = cM(ix(i)): eV(i) = cV(ix(i))
+    Next i
+    For i = 1 To ns
+        sel(i) = sel2(i)
+    Next i
+
+    ' ---- primera pasada: encabezados de grupo (nivel 1, 2 y 3) y su posicion relativa ----
+    Dim hL() As Long, hT() As String, hS() As Long, hE() As Long, nH As Long, cRel() As Long, r As Long
+    Dim o1 As Long, o2 As Long, o3 As Long, show2 As Boolean, nDist As Long, a As Long
+    ReDim hL(1 To 2 * nList + 10): ReDim hT(1 To 2 * nList + 10): ReDim hS(1 To 2 * nList + 10): ReDim hE(1 To 2 * nList + 10)
+    ReDim cRel(1 To nList)
+    r = 0: nH = 0: o1 = 0: o2 = 0: o3 = 0
+    For p = 1 To nList
+        If p = 1 Or e1(p) <> e1(IIf(p > 1, p - 1, 1)) Then
+            If o3 > 0 Then hE(o3) = r - 1
+            If o2 > 0 Then hE(o2) = r - 1
+            If o1 > 0 Then hE(o1) = r - 1
+            o2 = 0: o3 = 0
+            nH = nH + 1: hL(nH) = 1: hT(nH) = e1(p): hS(nH) = r: o1 = nH: r = r + 1
+            ' cuantos valores distintos de nivel 2 tiene este grupo
+            nDist = 0
+            For q = p To nList
+                If e1(q) <> e1(p) Then Exit For
+                If q = p Then
+                    nDist = 1
+                ElseIf e2(q) <> e2(q - 1) Then
+                    nDist = nDist + 1
+                End If
+            Next q
+            show2 = (nDist > 1) Or (Left$(e2(p), 4) <> "Sin ")
+            a = 1
+        Else
+            a = 0
+        End If
+        If show2 And (a = 1 Or e2(p) <> e2(IIf(p > 1, p - 1, 1))) Then
+            If o3 > 0 Then hE(o3) = r - 1
+            If o2 > 0 Then hE(o2) = r - 1
+            o3 = 0
+            nH = nH + 1: hL(nH) = 2: hT(nH) = e2(p): hS(nH) = r: o2 = nH: r = r + 1
+            a = 1
+        End If
+        If a = 1 Or e3(p) <> e3(IIf(p > 1, p - 1, 1)) Or e2(p) <> e2(IIf(p > 1, p - 1, 1)) Then
+            If o3 > 0 Then hE(o3) = r - 1
+            nH = nH + 1: hL(nH) = 3: hT(nH) = e3(p): hS(nH) = r: o3 = nH: r = r + 1
+        End If
+        cRel(p) = r: r = r + 1
+    Next p
+    If o3 > 0 Then hE(o3) = r - 1
+    If o2 > 0 Then hE(o2) = r - 1
+    If o1 > 0 Then hE(o1) = r - 1
+
+    ' ---- posiciones ----
+    Dim fC As Long, fT As Long, fH As Long, f1 As Long, fN As Long, rngO As String, rngH As String, rngM As String, rngN As String, rngK As String
+    fC = 13 + nk + 3                       ' titulo del resumen por clasificacion
+    fT = fC + 2 + nH + 2                   ' titulo del listado
+    fH = fT + 1: f1 = fH + 1: fN = f1 + r - 1
+    rngO = "$O$" & f1 & ":$O$" & fN: rngH = "$H$" & f1 & ":$H$" & fN
+    rngM = "$M$" & f1 & ":$M$" & fN: rngN = "$N$" & f1 & ":$N$" & fN: rngK = "$K$" & f1 & ":$K$" & fN
+
+    ' ---- listado de conceptos (editable: cantidad y precio original) ----
+    wo.Cells(fT, 1).Value = "CONCEPTOS ENCONTRADOS (" & ns & ")" & IIf(ns > 3000, " - se muestran los primeros 3000", "") & _
+        "  -  clasificados por " & Choose(modo, "elemento y medida / formato", "material/tipo, elemento y medida", "elemento, material y medida") & _
+        "  -  edita la Cantidad (col. M) o el P.U. original (col. F)"
+    wo.Cells(fT, 1).Font.Bold = True
+    wo.Range(wo.Cells(fT, 1), wo.Cells(fT, 19)).Interior.Color = RGB(217, 217, 217)
+    enc = Array("Proyecto", "Desarrollo", "Codigo", "Descripcion", "Unidad", "P.U. original", "Ano del precio", "P.U. actualizado", _
+                "Archivo de origen", "Confianza", "Monto estimado", "Factor de inflacion", "Cantidad (editable)", "Importe", "Clave", _
+                "Elemento", "Material / tipo", "Variedad", "Medida / formato")
+    For j = 0 To UBound(enc)
+        wo.Cells(fH, 1 + j).Value = enc(j)
+    Next j
+    With wo.Range(wo.Cells(fH, 1), wo.Cells(fH, 19))
+        .Font.Bold = True: .Interior.Color = RGB(0, 0, 0): .Font.Color = RGB(255, 255, 255): .WrapText = True
+    End With
+    For i = 1 To nList
+        f = f1 + cRel(i)
+        wo.Cells(f, 1).Value = gProy(sel(i)): wo.Cells(f, 2).Value = gDes(sel(i)): wo.Cells(f, 3).Value = gCod(sel(i))
+        wo.Cells(f, 4).Value = Left$(gDescO(sel(i)), 400): wo.Cells(f, 5).Value = gUniO(sel(i))
+        wo.Cells(f, 6).Value = gPU0(sel(i)): wo.Cells(f, 7).Value = gAnio(sel(i))
+        wo.Cells(f, 9).Value = gArch(sel(i)): wo.Cells(f, 10).Value = gConf(sel(i))
+        If gEst(sel(i)) Then wo.Cells(f, 11).Value = "SI"
+        If gPU0(sel(i)) > 0 Then wo.Cells(f, 12).Value = gPU(sel(i)) / gPU0(sel(i)) Else wo.Cells(f, 12).Value = 1
+        wo.Cells(f, 8).Formula = "=F" & f & "*L" & f
+        wo.Cells(f, 13).Value = 1
+        wo.Cells(f, 14).Formula = "=M" & f & "*H" & f
+        wo.Cells(f, 15).Formula = "="";""&A" & f & "&""|""&IF(B" & f & "="""",""(sin desarrollo)"",SUBSTITUTE(B" & f & ",""; "","";""&A" & f & "&""|""))&"";"""
+        wo.Cells(f, 16).Value = eE(i): wo.Cells(f, 17).Value = eM(i): wo.Cells(f, 18).Value = eV(i): wo.Cells(f, 19).Value = e3(i)
+    Next i
+    ' encabezados de grupo dentro del listado (con totales que se recalculan)
+    Dim hs_ As Long, he_ As Long, gO As String, colorH As Long, sangria As String
+    For a = 1 To nH
+        f = f1 + hS(a): hs_ = f1 + hS(a) + 1: he_ = f1 + hE(a)
+        If hL(a) = 1 Then
+            colorH = RGB(217, 217, 217): sangria = ""
+        ElseIf hL(a) = 2 Then
+            colorH = RGB(234, 234, 234): sangria = "      "
+        Else
+            colorH = RGB(245, 245, 245): sangria = "            "
+        End If
+        wo.Cells(f, 1).Value = sangria & IIf(hL(a) = 3, "Medida / formato: ", "") & UCase$(hT(a))
+        If he_ >= hs_ Then
+            gO = "O" & hs_ & ":O" & he_
+            wo.Cells(f, 3).Formula = "=COUNTIF(" & gO & ",""?*"")"
+            wo.Cells(f, 8).FormulaArray = "=IF(C" & f & "=0,0,MEDIAN(IF(" & gO & "<>""""," & "H" & hs_ & ":H" & he_ & ")))"
+            wo.Cells(f, 13).Formula = "=SUMIF(" & gO & ",""?*"",M" & hs_ & ":M" & he_ & ")"
+            wo.Cells(f, 14).Formula = "=SUMIF(" & gO & ",""?*"",N" & hs_ & ":N" & he_ & ")"
+        End If
+        wo.Cells(f, 4).Value = "conceptos en el grupo (col. C)  -  mediana del P.U. actualizado (col. H)"
+        With wo.Range(wo.Cells(f, 1), wo.Cells(f, 19))
+            .Interior.Color = colorH: .Font.Bold = True
+        End With
+        wo.Cells(f, 4).Font.Bold = False: wo.Cells(f, 4).Font.Italic = True
+    Next a
+    If r > 0 Then
+        wo.Range(wo.Cells(f1, 6), wo.Cells(fN, 6)).NumberFormat = "$#,##0.00"
+        wo.Range(wo.Cells(f1, 8), wo.Cells(fN, 8)).NumberFormat = "$#,##0.00"
+        wo.Range(wo.Cells(f1, 12), wo.Cells(fN, 12)).NumberFormat = "0.0000"
+        wo.Range(wo.Cells(f1, 14), wo.Cells(fN, 14)).NumberFormat = "$#,##0.00"
+    End If
+
+    ' ---- resumen por clasificacion (arriba del listado) ----
+    wo.Cells(fC, 1).Value = "RESUMEN POR CLASIFICACION (cada renglon resume su grupo del listado de abajo)"
+    wo.Cells(fC, 1).Font.Bold = True
+    wo.Range(wo.Cells(fC, 1), wo.Cells(fC, 11)).Interior.Color = RGB(217, 217, 217)
+    enc = Array("Clasificacion", "", "Num. conceptos", "P.U. mediana", "P.U. minimo", "P.U. maximo", "", "", "", "Cantidad total", "Importe total")
+    For j = 0 To UBound(enc)
+        wo.Cells(fC + 1, 1 + j).Value = enc(j)
+    Next j
+    With wo.Range(wo.Cells(fC + 1, 1), wo.Cells(fC + 1, 11))
+        .Font.Bold = True: .Interior.Color = RGB(0, 0, 0): .Font.Color = RGB(255, 255, 255): .WrapText = True
+    End With
+    For a = 1 To nH
+        f = fC + 1 + a: hs_ = f1 + hS(a) + 1: he_ = f1 + hE(a)
+        If hL(a) = 1 Then
+            sangria = "": colorH = RGB(217, 217, 217)
+        ElseIf hL(a) = 2 Then
+            sangria = "      ": colorH = RGB(234, 234, 234)
+        Else
+            sangria = "            ": colorH = RGB(255, 255, 255)
+        End If
+        wo.Cells(f, 1).Value = sangria & hT(a)
+        If he_ >= hs_ Then
+            gO = "O" & hs_ & ":O" & he_
+            wo.Cells(f, 3).Formula = "=COUNTIF(" & gO & ",""?*"")"
+            wo.Cells(f, 4).FormulaArray = "=IF(C" & f & "=0,0,MEDIAN(IF(" & gO & "<>"""",H" & hs_ & ":H" & he_ & ")))"
+            wo.Cells(f, 5).FormulaArray = "=IF(C" & f & "=0,0,MIN(IF(" & gO & "<>"""",H" & hs_ & ":H" & he_ & ")))"
+            wo.Cells(f, 6).FormulaArray = "=IF(C" & f & "=0,0,MAX(IF(" & gO & "<>"""",H" & hs_ & ":H" & he_ & ")))"
+            wo.Cells(f, 10).Formula = "=SUMIF(" & gO & ",""?*"",M" & hs_ & ":M" & he_ & ")"
+            wo.Cells(f, 11).Formula = "=SUMIF(" & gO & ",""?*"",N" & hs_ & ":N" & he_ & ")"
+        End If
+        With wo.Range(wo.Cells(f, 1), wo.Cells(f, 11))
+            .Interior.Color = colorH
+        End With
+        If hL(a) < 3 Then wo.Range(wo.Cells(f, 1), wo.Cells(f, 11)).Font.Bold = True
+    Next a
+    ' agrupadores (esquema) cerrados: solo se ven los grupos principales
+    AgruparPC wo, nH, hL, hS, hE, f1, fC
+    If nH > 0 Then
+        wo.Range(wo.Cells(fC + 2, 4), wo.Cells(fC + 1 + nH, 6)).NumberFormat = "$#,##0.00"
+        wo.Range(wo.Cells(fC + 2, 10), wo.Cells(fC + 1 + nH, 10)).NumberFormat = "#,##0.00"
+        wo.Range(wo.Cells(fC + 2, 11), wo.Cells(fC + 1 + nH, 11)).NumberFormat = "$#,##0.00"
+    End If
+
+    ' resumen con formulas sobre el listado
+    Dim pat As String, crit As String
+    f = 14
+    For k = 1 To nk
+        Dim uMax As String
+        uMax = ""
+        For i = 1 To nList
+            If InStr(1, ";" & Replace(IIf(Len(gDes(sel(i))) = 0, "(sin desarrollo)", gDes(sel(i))), "; ", ";") & ";", ";" & Split(kP(k), "|")(1) & ";", vbBinaryCompare) > 0 _
+               And gProy(sel(i)) = Split(kP(k), "|")(0) Then uMax = gUniN(sel(i)): Exit For
+        Next i
+        wo.Cells(f, 1).Value = Split(kP(k), "|")(0)
+        wo.Cells(f, 2).Value = Split(kP(k), "|")(1)
+        pat = """;""&$A" & f & "&""|""&$B" & f & "&"";"""
+        crit = """*""&" & pat & "&""*"""
+        wo.Cells(f, 3).Formula = "=COUNTIF(" & rngO & "," & crit & ")"
+        wo.Cells(f, 4).FormulaArray = "=IF(C" & f & "=0,0,MEDIAN(IF(ISNUMBER(SEARCH(" & pat & "," & rngO & "))," & rngH & ")))"
+        wo.Cells(f, 5).FormulaArray = "=IF(C" & f & "=0,0,MIN(IF(ISNUMBER(SEARCH(" & pat & "," & rngO & "))," & rngH & ")))"
+        wo.Cells(f, 6).FormulaArray = "=IF(C" & f & "=0,0,MAX(IF(ISNUMBER(SEARCH(" & pat & "," & rngO & "))," & rngH & ")))"
+        wo.Cells(f, 7).Value = uMax
+        wo.Cells(f, 8).Formula = "=IF(ISNUMBER($B$8),D" & f & "*$B$8,IF(G" & f & "=""M2"",D" & f & ",""Indica cantidad por m2 en B8""))"
+        wo.Cells(f, 9).Formula = "=COUNTIFS(" & rngO & "," & crit & "," & rngK & ",""SI"")"
+        wo.Cells(f, 10).Formula = "=SUMIF(" & rngO & "," & crit & "," & rngM & ")"
+        wo.Cells(f, 11).Formula = "=SUMIF(" & rngO & "," & crit & "," & rngN & ")"
+        f = f + 1
+    Next k
+    wo.Range(wo.Cells(14, 4), wo.Cells(13 + nk, 6)).NumberFormat = "$#,##0.00"
+    wo.Range(wo.Cells(14, 8), wo.Cells(13 + nk, 8)).NumberFormat = "$#,##0.00"
+    wo.Range(wo.Cells(14, 10), wo.Cells(13 + nk, 10)).NumberFormat = "#,##0.00"
+    wo.Range(wo.Cells(14, 11), wo.Cells(13 + nk, 11)).NumberFormat = "$#,##0.00"
+    wo.Columns(15).Hidden = True
+    AjustarColumnas wo, Array(16, 22, 14, 70, 9, 13, 8, 14, 40, 10, 10, 10, 12, 14, 4, 26, 24, 18, 20)
+    wo.Columns(4).WrapText = True
+    Application.ScreenUpdating = True
+    wo.Parent.Activate
+    wo.Activate
+    MsgBox ns & " conceptos encontrados. El resultado se abrio en un archivo nuevo; guardalo con el nombre que quieras.", vbInformation
+End Sub
+
+' ============================================================================
+'  BOTON 3: 10 conceptos mas representativos
+' ============================================================================
+Public Sub DiezConceptos()
+    Dim ws As Worksheet, lista() As String, n As Long, msg As String, resp As Variant, sel As Long
+    Dim nombre As String, nuevo As Worksheet, i As Long
+    ReDim lista(1 To 50)
+    For Each ws In ThisWorkbook.Worksheets
+        If Left$(ws.Name, 4) = "10C_" Then
+            n = n + 1: lista(n) = Mid$(ws.Name, 5)
+        End If
+    Next ws
+    If n = 0 Then
+        MsgBox "No hay listas de 10 conceptos cargadas (hojas 10C_...).", vbExclamation
+        Exit Sub
+    End If
+    Dim nombres() As String
+    ReDim nombres(1 To n)
+    For i = 1 To n
+        nombres(i) = Replace(lista(i), "_", " ")
+    Next i
+    sel = ElegirDeLista("10 conceptos mas representativos", "Escribe el numero del proyecto:", nombres, n, False)
+    If sel = 0 Then Exit Sub
+    nombre = "10 CONCEPTOS " & Replace(lista(sel), "_", " ")
+    If Len(nombre) > 31 Then nombre = Left$(nombre, 31)
+    Application.ScreenUpdating = False
+    Dim plantilla As Worksheet, estado As Long
+    Set plantilla = ThisWorkbook.Worksheets("10C_" & lista(sel))
+    estado = plantilla.Visible
+    plantilla.Visible = -1          ' se muestra un momento para poder copiarla
+    plantilla.Copy                  ' sin argumentos: crea un libro nuevo con la copia
+    Set nuevo = ActiveSheet
+    plantilla.Visible = estado
+    nuevo.Name = nombre
+    Application.ScreenUpdating = True
+    nuevo.Parent.Activate
+    nuevo.Activate
+    nuevo.Range("A1").Select
+    MsgBox "La lista se abrio en un archivo nuevo; guardalo con el nombre que quieras.", vbInformation
+End Sub
+
+' ============================================================================
+'  Botones en las hojas
+' ============================================================================
+Public Sub CrearBotones()
+    Dim ws As Worksheet
+    If ExisteHoja(HOJA_MENU) Then
+        Set ws = ThisWorkbook.Worksheets(HOJA_MENU)
+        BorrarBotones ws
+        NuevoBoton ws, ws.Range("B9"), 300, 34, "Calcular parametrico por area", "CalcularParametrico", RGB(0, 0, 0)
+        NuevoBoton ws, ws.Range("B12"), 300, 34, "Precio y costo m2 por concepto", "IrPrecioConcepto", RGB(64, 64, 64)
+        NuevoBoton ws, ws.Range("B15"), 300, 34, "10 conceptos mas representativos", "DiezConceptos", RGB(0, 0, 0)
+        NuevoBoton ws, ws.Range("B18"), 300, 34, "Costo m2 edificacion", "CostoM2Edificacion", RGB(0, 0, 0)
+        NuevoBoton ws, ws.Range("B21"), 300, 28, "Mostrar / ocultar configuracion", "MostrarOcultarConfiguracion", RGB(118, 118, 118)
+    End If
+    If ExisteHoja(HOJA_PC) Then
+        Set ws = ThisWorkbook.Worksheets(HOJA_PC)
+        BorrarBotones ws
+        NuevoBoton ws, ws.Range("D4"), 170, 30, "Buscar concepto", "PrecioConcepto", RGB(64, 64, 64)
+        NuevoBoton ws, ws.Range("D7"), 170, 26, "Volver al menu", "IrMenu", RGB(118, 118, 118)
+    End If
+End Sub
+
+Private Sub BorrarBotones(ws As Worksheet)
+    Dim i As Long
+    For i = ws.Shapes.Count To 1 Step -1
+        If Left$(ws.Shapes(i).Name, 4) = "btn_" Then ws.Shapes(i).Delete
+    Next i
+End Sub
+
+Private Sub NuevoBoton(ws As Worksheet, ancla As Range, ByVal ancho As Double, ByVal alto As Double, _
+                       ByVal texto As String, ByVal macro As String, ByVal colorFondo As Long)
+    Dim shp As Object, btn As Object
+    On Error Resume Next
+    Set shp = ws.Shapes.AddShape(5, ancla.Left, ancla.Top, ancho, alto)  ' 5 = rectangulo redondeado
+    If shp Is Nothing Then
+        ' si Excel no permite figuras, se usa un boton de formulario
+        Err.Clear
+        Set btn = ws.Buttons.Add(ancla.Left, ancla.Top, ancho, alto)
+        If btn Is Nothing Then
+            MsgBox "Excel no permitio crear el boton '" & texto & "'. Puedes ejecutar la macro " & macro & " con Alt+F8.", vbExclamation
+            Exit Sub
+        End If
+        btn.Name = "btn_" & macro
+        btn.OnAction = macro
+        btn.Caption = texto
+        Exit Sub
+    End If
+    shp.Name = "btn_" & macro
+    shp.OnAction = macro
+    shp.Fill.ForeColor.RGB = colorFondo
+    shp.Line.Visible = False
+    With shp.TextFrame2
+        .TextRange.Text = texto
+        .TextRange.Font.Size = 12
+        .TextRange.Font.Bold = True
+        .TextRange.Font.Fill.ForeColor.RGB = RGB(255, 255, 255)
+        .TextRange.ParagraphFormat.Alignment = 2   ' centrado
+        .VerticalAnchor = 3                        ' medio
+    End With
+End Sub
+
+Public Sub MostrarOcultarConfiguracion()
+    Dim ws As Worksheet, mostrar As Boolean
+    mostrar = (ThisWorkbook.Worksheets(HOJA_AREAS).Visible <> -1)
+    Application.ScreenUpdating = False
+    For Each ws In ThisWorkbook.Worksheets
+        If ws.Name <> HOJA_MENU And ws.Name <> HOJA_PC And Left$(ws.Name, 4) <> "10C_" Then
+            If mostrar Then ws.Visible = -1 Else ws.Visible = 0
+        End If
+    Next ws
+    ThisWorkbook.Worksheets(HOJA_MENU).Activate
+    Application.ScreenUpdating = True
+    If mostrar Then
+        MsgBox "Hojas de configuracion y catalogos visibles. Presiona el boton otra vez para ocultarlas.", vbInformation
+    End If
+End Sub
+
+Public Sub IrPrecioConcepto()
+    ThisWorkbook.Worksheets(HOJA_PC).Activate
+    ThisWorkbook.Worksheets(HOJA_PC).Range("C4").Select
+End Sub
+
+Public Sub IrMenu()
+    ThisWorkbook.Worksheets(HOJA_MENU).Activate
+End Sub
+
+' ============================================================================
+'  Clasificacion de conceptos (Precio por concepto)
+'  Reglas en la hoja CLASIFICACION: A Atributo (ELEMENTO / MATERIAL / VARIEDAD),
+'  B Etiqueta, C Palabras clave separadas por |, D Prioridad (A = gana siempre, B = gana la que aparece primero)
+' ============================================================================
+
+Private Sub LeerReglasClas()
+    Dim w As Worksheet, r As Long
+    clN = 0
+    ReDim clA(1 To 400): ReDim clL(1 To 400): ReDim clK(1 To 400): ReDim clP(1 To 400)
+    If Not ExisteHoja("CLASIFICACION") Then Exit Sub
+    Set w = ThisWorkbook.Worksheets("CLASIFICACION")
+    r = 5
+    Do While Len(ValTxt(w.Cells(r, 1).Value)) > 0
+        clN = clN + 1
+        If clN > UBound(clA) Then
+            ReDim Preserve clA(1 To clN + 200): ReDim Preserve clL(1 To clN + 200)
+            ReDim Preserve clK(1 To clN + 200): ReDim Preserve clP(1 To clN + 200)
+        End If
+        clA(clN) = UCase$(ValTxt(w.Cells(r, 1).Value))
+        clL(clN) = ValTxt(w.Cells(r, 2).Value)
+        clK(clN) = NormTxt(ValTxt(w.Cells(r, 3).Value))
+        clP(clN) = UCase$(ValTxt(w.Cells(r, 4).Value))
+        r = r + 1
+    Loop
+End Sub
+
+Private Function TextoClas(ByVal s As String) As String
+    Dim t As String, i As Long, c As String, r As String
+    t = NormTxt(s)
+    t = Replace(t, ChrW(215), "X"): t = Replace(t, "*", "X")
+    t = Replace(t, ChrW(216), " DIAM "): t = Replace(t, ChrW(248), " DIAM ")
+    r = ""
+    For i = 1 To Len(t)
+        c = Mid$(t, i, 1)
+        If (c >= "A" And c <= "Z") Or (c >= "0" And c <= "9") Or InStr(1, " ""/.,=", c, vbBinaryCompare) > 0 Then
+            r = r & c
+        Else
+            r = r & " "
+        End If
+    Next i
+    Do While InStr(1, r, "  ", vbBinaryCompare) > 0
+        r = Replace(r, "  ", " ")
+    Loop
+    TextoClas = " " & Trim$(r) & " "
+End Function
+
+Private Function Cabeza(ByVal t As String) As String
+    Dim p As Long, q As Long, m As Variant, k As Long
+    m = Array(" INCLUYE", " INCLUYENDO", " INC ", " INC.", " INCL ", " INCL.", " EL PRECIO UNITARIO", " P.U. INCLUYE", " INCUYE")
+    p = Len(t)
+    For k = LBound(m) To UBound(m)
+        q = InStr(1, t, m(k), vbBinaryCompare) - 1
+        If q >= 0 And q < p And q > 15 Then p = q
+    Next k
+    If p > 180 Then p = 180
+    Cabeza = Left$(t, p) & " "
+End Function
+
+' posicion (base 0) de la primera palabra clave que aparece al inicio de una palabra; -1 si ninguna
+Private Function PosKw(ByVal t As String, ByVal kws As String) As Long
+    Dim a() As String, i As Long, q As Long, best As Long, k As String
+    best = -1
+    a = Split(kws, "|")
+    For i = LBound(a) To UBound(a)
+        k = Trim$(a(i))
+        If Len(k) > 0 Then
+            q = InStr(1, t, " " & k, vbBinaryCompare) - 1
+            If q >= 0 Then
+                If best < 0 Or q < best Then best = q
+            End If
+        End If
+    Next i
+    PosKw = best
+End Function
+
+Private Function ClasificaAttr(ByVal attr As String, ByVal t As String) As String
+    Dim i As Long, q As Long, bp As Long, best As String
+    For i = 1 To clN
+        If clA(i) = attr And clP(i) = "A" Then
+            If PosKw(t, clK(i)) >= 0 Then ClasificaAttr = clL(i): Exit Function
+        End If
+    Next i
+    bp = 1000000: best = ""
+    For i = 1 To clN
+        If clA(i) = attr And clP(i) <> "A" Then
+            q = PosKw(t, clK(i))
+            If q >= 0 And q < bp Then bp = q: best = clL(i)
+        End If
+    Next i
+    ClasificaAttr = best
+End Function
+
+' ---------------------------------------------------------------- medidas
+Private Function EsDig(ByVal c As String) As Boolean
+    EsDig = (c >= "0" And c <= "9" And Len(c) = 1)
+End Function
+
+Private Function NumIzq(ByVal t As String, ByVal i As Long, ByRef ini As Long) As String
+    ' numero que termina justo antes de la posicion i (base 1), saltando espacios
+    Dim j As Long, fin As Long, s As String
+    j = i - 1
+    Do While j >= 1
+        If Mid$(t, j, 1) <> " " Then Exit Do
+        j = j - 1
+    Loop
+    fin = j
+    Do While j >= 1
+        If Not (EsDig(Mid$(t, j, 1)) Or Mid$(t, j, 1) = "." Or Mid$(t, j, 1) = ",") Then Exit Do
+        j = j - 1
+    Loop
+    ini = j + 1
+    If fin >= ini Then s = Mid$(t, ini, fin - ini + 1) Else s = ""
+    NumIzq = QuitaPuntos(s)
+End Function
+
+Private Function NumDer(ByVal t As String, ByVal i As Long, ByRef fin As Long) As String
+    ' numero que empieza en la posicion i (base 1), saltando espacios; fin = posicion siguiente
+    Dim j As Long, ini As Long, s As String
+    j = i
+    Do While j <= Len(t)
+        If Mid$(t, j, 1) <> " " Then Exit Do
+        j = j + 1
+    Loop
+    ini = j
+    Do While j <= Len(t)
+        If Not (EsDig(Mid$(t, j, 1)) Or Mid$(t, j, 1) = "." Or Mid$(t, j, 1) = ",") Then Exit Do
+        j = j + 1
+    Loop
+    s = QuitaPuntos(Mid$(t, ini, j - ini))
+    If Len(s) = 0 And Mid$(t, ini, 5) = "LIBRE" Then
+        NumDer = "LIBRE": fin = ini + 5: Exit Function
+    End If
+    If Len(s) > 0 Then fin = ini + Len(s) Else fin = ini
+    NumDer = s
+End Function
+
+Private Function QuitaPuntos(ByVal s As String) As String
+    Do While Len(s) > 0
+        If Left$(s, 1) = "." Or Left$(s, 1) = "," Then s = Mid$(s, 2) Else Exit Do
+    Loop
+    Do While Len(s) > 0
+        If Right$(s, 1) = "." Or Right$(s, 1) = "," Then s = Left$(s, Len(s) - 1) Else Exit Do
+    Loop
+    QuitaPuntos = s
+End Function
+
+Private Function ANum(ByVal s As String, ByRef ok As Boolean) As Double
+    Dim n As Long, p As Long
+    ok = False: ANum = 0
+    If Len(s) = 0 Or s = "LIBRE" Then Exit Function
+    s = Replace(s, ",", ".")
+    n = Len(s) - Len(Replace(s, ".", ""))
+    Do While n > 1
+        p = InStr(1, s, ".", vbBinaryCompare)
+        s = Left$(s, p - 1) & Mid$(s, p + 1)
+        n = n - 1
+    Loop
+    On Error GoTo malo
+    ANum = Val(s): ok = True
+    Exit Function
+malo:
+    ok = False
+End Function
+
+Private Function Fmt1(ByVal v As Double) As String
+    v = Round(v, 1)
+    If v = Int(v) Then Fmt1 = CStr(CLng(v)) Else Fmt1 = Replace(Format(v, "0.0"), ",", ".")
+End Function
+
+Private Function FmtNum(ByVal s As String) As String
+    Dim ok As Boolean, v As Double
+    v = ANum(s, ok)
+    If ok Then FmtNum = Fmt1(v) Else FmtNum = s
+End Function
+
+Private Function UnidadEn(ByVal t As String, ByVal j As Long) As String
+    Dim u As Variant, k As Variant, i As Long
+    Do While j <= Len(t)
+        If Mid$(t, j, 1) <> " " Then Exit Do
+        j = j + 1
+    Loop
+    u = Array("MM", "CMS", "CM", "MTS", "MT", "ML", "M ", "M.", "M,", """", "PULG")
+    k = Array("mm", "cm", "cm", "m", "m", "m", "m", "m", "m", "in", "in")
+    For i = 0 To UBound(u)
+        If Mid$(t, j, Len(u(i))) = u(i) Then UnidadEn = k(i): Exit Function
+    Next i
+    UnidadEn = ""
+End Function
+
+Private Function MedDims(ByVal t As String) As String
+    Dim n As Long, i As Long, a As String, b As String, c As String, ia As Long, jb As Long, jc As Long, kk As Long
+    Dim u As String, va As Double, vb As Double, vc As Double, oa As Boolean, ob As Boolean, oc As Boolean, mx As Double, f As Double
+    Dim c1 As String, c2 As String, sa As String, sb As String, sc As String, dec As Boolean, txt As String
+    n = Len(t)
+    For i = 2 To n - 1
+        If Mid$(t, i, 1) = "X" Then
+            c1 = Mid$(t, i - 1, 1): c2 = Mid$(t, i + 1, 1)
+            If Not (c1 >= "A" And c1 <= "Z") And Not ((c2 >= "A" And c2 <= "Z") And Mid$(t, i + 1, 5) <> "LIBRE") Then
+                a = NumIzq(t, i, ia)
+                b = NumDer(t, i + 1, jb)
+                If Len(a) > 0 And Len(b) > 0 Then
+                    If ia <= 1 Or InStr(1, " ""/", Mid$(t, ia - 1, 1), vbBinaryCompare) > 0 Then
+                        c = "": jc = jb
+                        kk = jb
+                        Do While kk <= n
+                            If Mid$(t, kk, 1) <> " " Then Exit Do
+                            kk = kk + 1
+                        Loop
+                        If kk <= n Then
+                            If Mid$(t, kk, 1) = "X" Then c = NumDer(t, kk + 1, jc)
+                        End If
+                        If Len(c) > 0 Then u = UnidadEn(t, jc) Else u = UnidadEn(t, jb)
+                        va = ANum(a, oa): vb = ANum(b, ob): vc = ANum(c, oc)
+                        If oa Or ob Or oc Then
+                            mx = 0: dec = False
+                            If oa Then
+                                If va > mx Then mx = va
+                                If va <> Int(va) Then dec = True
+                            End If
+                            If ob Then
+                                If vb > mx Then mx = vb
+                                If vb <> Int(vb) Then dec = True
+                            End If
+                            If oc Then
+                                If vc > mx Then mx = vc
+                                If vc <> Int(vc) Then dec = True
+                            End If
+                            If u = "mm" Then
+                                f = 0.1
+                            ElseIf u = "m" Then
+                                If mx < 20 Then f = 100 Else f = 1
+                            ElseIf u = "in" Then
+                                f = 2.54
+                            Else
+                                If mx >= 150 Then
+                                    f = 0.1
+                                ElseIf mx < 10 And dec Then
+                                    f = 100
+                                Else
+                                    f = 1
+                                End If
+                            End If
+                            If oa Then sa = Fmt1(va * f) Else sa = "libre"
+                            If ob Then sb = Fmt1(vb * f) Else sb = "libre"
+                            ' menor primero (40 x 80 = 80 x 40)
+                            If oa And ob Then
+                                If va > vb Then txt = sb & " x " & sa Else txt = sa & " x " & sb
+                            ElseIf oa Then
+                                txt = sa & " x " & sb
+                            Else
+                                txt = sb & " x " & sa
+                            End If
+                            If Len(c) > 0 Then
+                                If oc Then sc = Fmt1(vc * f) Else sc = "libre"
+                                txt = txt & " x " & sc
+                            End If
+                            MedDims = txt & " cm"
+                            Exit Function
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    Next i
+    MedDims = ""
+End Function
+
+Private Function MedCalibre(ByVal t As String) As String
+    Dim keys As Variant, k As Long, q As Long, j As Long, kk As Long, tok As String, s As String, s2 As String, ini As Long, ini2 As Long, us As Variant
+    keys = Array(" CALIBRE", " CAL.", " CAL ", " NO.", " NUM.")
+    For k = 0 To UBound(keys)
+        q = InStr(1, t, keys(k), vbBinaryCompare)
+        Do While q > 0
+            j = q + Len(keys(k))
+            Do While j <= Len(t)
+                If Mid$(t, j, 1) <> " " And Mid$(t, j, 1) <> "." Then Exit Do
+                j = j + 1
+            Loop
+            kk = j
+            Do While kk <= Len(t)
+                If Not (EsDig(Mid$(t, kk, 1)) Or Mid$(t, kk, 1) = "/" Or Mid$(t, kk, 1) = "X") Then Exit Do
+                kk = kk + 1
+            Loop
+            tok = Mid$(t, j, kk - j)
+            Do While Len(tok) > 0
+                If Right$(tok, 1) = "X" Or Right$(tok, 1) = "/" Then tok = Left$(tok, Len(tok) - 1) Else Exit Do
+            Loop
+            If CalibreOk(tok, Mid$(t, kk, 5)) Then
+                If InStr(1, Mid$(t, kk, 5), "KCM", vbBinaryCompare) > 0 Or InStr(1, Mid$(t, kk, 5), "MCM", vbBinaryCompare) > 0 Then
+                    MedCalibre = tok & " kcmil"
+                Else
+                    MedCalibre = "Cal. " & LCase$(tok)
+                End If
+                Exit Function
+            End If
+            q = InStr(q + 1, t, keys(k), vbBinaryCompare)
+        Loop
+    Next k
+    us = Array(" AWG", " KCM", " MCM")
+    For k = 0 To UBound(us)
+        q = InStr(1, t, us(k), vbBinaryCompare)
+        If q > 1 Then
+            s = NumIzq(t, q + 1, ini)
+            If ini >= 3 Then
+                If Mid$(t, ini - 1, 1) = "/" Then
+                    s2 = NumIzq(t, ini - 1, ini2)
+                    s = s2 & "/" & s
+                End If
+            End If
+            If Len(s) > 0 Then
+                If k = 0 Then
+                    If CalibreOk(s, "") Then MedCalibre = "Cal. " & s: Exit Function
+                Else
+                    MedCalibre = s & " kcmil": Exit Function
+                End If
+            End If
+        End If
+    Next k
+    MedCalibre = ""
+End Function
+
+Private Function CalibreOk(ByVal tok As String, ByVal sig As String) As Boolean
+    Dim p() As String
+    CalibreOk = False
+    If Len(tok) = 0 Then Exit Function
+    If Not EsDig(Left$(tok, 1)) Then Exit Function
+    If InStr(1, tok, "X", vbBinaryCompare) > 0 Then
+        p = Split(tok, "X")
+        If UBound(p) = 1 Then CalibreOk = SoloDig(p(0)) And SoloDig(p(1)) And Len(p(0)) <= 2 And Len(p(1)) <= 2
+        Exit Function
+    End If
+    If InStr(1, tok, "/", vbBinaryCompare) > 0 Then
+        CalibreOk = (tok = "1/0" Or tok = "2/0" Or tok = "3/0" Or tok = "4/0")
+        Exit Function
+    End If
+    If Not SoloDig(tok) Then Exit Function
+    If Len(tok) <= 2 Then
+        CalibreOk = (CLng(tok) <= 40)
+    ElseIf InStr(1, sig, "KCM", vbBinaryCompare) > 0 Or InStr(1, sig, "MCM", vbBinaryCompare) > 0 Then
+        CalibreOk = True
+    End If
+End Function
+
+Private Function DiamOk(ByVal s As String) As Boolean
+    Dim p() As String, i As Long, a() As String
+    DiamOk = False
+    p = Split(s, " ")
+    If UBound(p) > 1 Then Exit Function
+    For i = 0 To UBound(p)
+        If InStr(1, p(i), "/", vbBinaryCompare) > 0 Then
+            a = Split(p(i), "/")
+            If UBound(a) <> 1 Then Exit Function
+            If Not SoloDig(a(0)) Or Not SoloDig(a(1)) Or Len(a(0)) > 2 Or Len(a(1)) > 2 Then Exit Function
+        Else
+            If Not SoloDig(p(i)) Or Len(p(i)) > 2 Then Exit Function
+            If CLng(p(i)) > 48 Or CLng(p(i)) = 0 Then Exit Function
+        End If
+    Next i
+    DiamOk = True
+End Function
+
+Private Function SoloDig(ByVal s As String) As Boolean
+    Dim i As Long
+    SoloDig = (Len(s) > 0)
+    For i = 1 To Len(s)
+        If Not EsDig(Mid$(s, i, 1)) Then SoloDig = False: Exit Function
+    Next i
+End Function
+
+Private Function MedDiam(ByVal t As String) As String
+    Dim i As Long, j As Long, k As Long, s As String, keys As Variant, q As Long, fin As Long, u As String
+    For i = 1 To Len(t)
+        If Mid$(t, i, 1) = """" Or Mid$(t, i, 5) = " PULG" Then
+            j = i - 1
+            Do While j >= 1
+                If Mid$(t, j, 1) <> " " Then Exit Do
+                j = j - 1
+            Loop
+            k = j
+            Do While k >= 1
+                If Not (EsDig(Mid$(t, k, 1)) Or InStr(1, "/ .", Mid$(t, k, 1), vbBinaryCompare) > 0) Then Exit Do
+                k = k - 1
+            Loop
+            If j >= k + 1 Then
+                s = Trim$(Mid$(t, k + 1, j - k))
+                Do While Len(s) > 0
+                    If Left$(s, 1) = "." Or Left$(s, 1) = " " Then s = Mid$(s, 2) Else Exit Do
+                Loop
+                Do While Len(s) > 0
+                    If Right$(s, 1) = "." Or Right$(s, 1) = " " Then s = Left$(s, Len(s) - 1) Else Exit Do
+                Loop
+                If Len(s) > 0 Then
+                    If DiamOk(s) Then MedDiam = "Diam. " & s & """": Exit Function
+                End If
+            End If
+        End If
+    Next i
+    keys = Array(" DIAMETRO DE", " DIAMETRO", " DIAM.", " DIAM ")
+    For i = 0 To UBound(keys)
+        q = InStr(1, t, keys(i), vbBinaryCompare)
+        If q > 0 Then
+            s = NumDer(t, q + Len(keys(i)), fin)
+            u = UnidadEn(t, fin)
+            If Len(s) > 0 And Len(u) > 0 Then
+                If u = "in" Then MedDiam = "Diam. " & FmtNum(s) & """" Else MedDiam = "Diam. " & FmtNum(s) & " " & u
+                Exit Function
+            End If
+        End If
+    Next i
+    MedDiam = ""
+End Function
+
+Private Function MedEsp(ByVal t As String) As String
+    Dim keys As Variant, i As Long, q As Long, s As String, fin As Long, u As String, k As Long, uu As String, ini As Long
+    keys = Array(" ESPESOR DE", " ESPESOR", " ESP.", " ESP ")
+    For i = 0 To UBound(keys)
+        q = InStr(1, t, keys(i), vbBinaryCompare)
+        If q > 0 Then
+            s = NumDer(t, q + Len(keys(i)), fin)
+            u = UnidadEn(t, fin)
+            If Len(s) > 0 And (u = "mm" Or u = "cm") Then MedEsp = EspCm(s, u): Exit Function
+        End If
+    Next i
+    q = InStr(1, t, " DE ESPESOR", vbBinaryCompare)
+    If q > 3 Then
+        k = q - 1
+        Do While k >= 1
+            If Mid$(t, k, 1) <> " " Then Exit Do
+            k = k - 1
+        Loop
+        If k >= 2 Then
+            uu = Mid$(t, k - 1, 2)
+            If uu = "CM" Or uu = "MM" Then
+                s = NumIzq(t, k - 1, ini)
+                If Len(s) > 0 Then MedEsp = EspCm(s, LCase$(uu)): Exit Function
+            End If
+        End If
+    End If
+    MedEsp = ""
+End Function
+
+' espesor siempre en cm (20 mm = 2 cm)
+Private Function EspCm(ByVal s As String, ByVal u As String) As String
+    Dim ok As Boolean, v As Double
+    v = ANum(s, ok)
+    If Not ok Then EspCm = "Espesor " & s & " " & u: Exit Function
+    If u = "mm" Then v = v / 10
+    EspCm = "Espesor " & Fmt1(v) & " cm"
+End Function
+
+Private Function MedCap(ByVal t As String) As String
+    Dim u As Variant, lab As Variant, i As Long, q As Long, s As String, ini As Long
+    u = Array(" LTS", " LITROS", " GAL", " HP", " KVA", " KW", " WATTS", " W ", " TON", " BTU")
+    lab = Array("L", "L", "gal", "HP", "kVA", "kW", "W", "W", "ton", "BTU")
+    For i = 0 To UBound(u)
+        q = InStr(1, t, u(i), vbBinaryCompare)
+        If q > 1 Then
+            s = NumIzq(t, q + 1, ini)
+            If Len(s) > 0 Then
+                If EsDig(Left$(s, 1)) Then MedCap = s & " " & lab(i): Exit Function
+            End If
+        End If
+    Next i
+    MedCap = ""
+End Function
+
+Private Function MedAmp(ByVal t As String) As String
+    Dim u As Variant, i As Long, q As Long, s As String, ini As Long
+    u = Array(" AMP", " A ")
+    For i = 0 To UBound(u)
+        q = InStr(1, t, u(i), vbBinaryCompare)
+        If q > 1 Then
+            s = NumIzq(t, q + 1, ini)
+            If Len(s) > 0 Then
+                If EsDig(Left$(s, 1)) Then MedAmp = FmtNum(s) & " A": Exit Function
+            End If
+        End If
+    Next i
+    MedAmp = ""
+End Function
+
+Private Function MedidaDe(ByVal t As String, ByVal elemento As String) As String
+    Dim r As String, e As String
+    e = elemento
+    If Left$(e, 5) = "Cable" Then
+        r = MedCalibre(t)
+        If r = "" Then r = MedDiam(t)
+        If r = "" Then r = MedDims(t)
+    ElseIf Left$(e, 5) = "Tuber" Or Left$(e, 5) = "V" & ChrW(225) & "lvu" Or Left$(e, 8) = "Canaliza" Or Left$(e, 8) = "Coladera" Or Left$(e, 5) = "Bomba" Then
+        r = MedDiam(t)
+        If r = "" Then r = MedDims(t)
+        If r = "" Then r = MedCap(t)
+    ElseIf Left$(e, 7) = "Tablero" Or Left$(e, 6) = "Salida" Or Left$(e, 13) = "Transformador" Then
+        r = MedAmp(t)
+        If r = "" Then r = MedCap(t)
+        If r = "" Then r = MedDims(t)
+    ElseIf Left$(e, 10) = "Calentador" Or Left$(e, 4) = "Aire" Or Left$(e, 6) = "Tinaco" Or Left$(e, 9) = "Luminaria" Then
+        r = MedCap(t)
+        If r = "" Then r = MedDims(t)
+        If r = "" Then r = MedDiam(t)
+    Else
+        r = MedDims(t)
+        If r = "" Then r = MedEsp(t)
+    End If
+    MedidaDe = r
+End Function
+
+'' claves de acabado al inicio de la descripcion (P-05 piso, M-12 muro, Z-04 zoclo, R-03 repison, PL-02 plafon)
+Private Function CodigoAcabado(ByVal h As String) As String
+    Dim t As String, pre As Variant, lab As Variant, i As Long, q As Long, c As String
+    t = Left$(h, 30)
+    pre = Array(" PL ", " P ", " M ", " Z ", " R ")
+    lab = Array("Plaf" & ChrW(243) & "n / cielo", "Piso / pavimento", "Muro / lambr" & ChrW(237) & "n / recubrimiento de muro", "Zoclo", "Cubierta / barra / repis" & ChrW(243) & "n")
+    For i = 0 To UBound(pre)
+        q = InStr(1, t, pre(i), vbBinaryCompare)
+        If q > 0 Then
+            c = Mid$(t, q + Len(pre(i)), 1)
+            If EsDig(c) Then CodigoAcabado = lab(i): Exit Function
+        End If
+    Next i
+    CodigoAcabado = ""
+End Function
+
+' clasifica un concepto: regresa elemento, material, variedad y medida
+Private Sub ClasificarConcepto(ByVal desc As String, ByRef el As String, ByRef ma As String, ByRef va As String, ByRef me_ As String)
+    Dim t As String, h As String
+    t = TextoClas(desc)
+    h = Cabeza(t)
+    el = ClasificaAttr("ELEMENTO", h)
+    If el = "" Then el = CodigoAcabado(h)
+    ma = ClasificaAttr("MATERIAL", h)
+    If ma = "" Then ma = ClasificaAttr("MATERIAL", t)
+    If ma = "" Then ma = "Sin material identificado"
+    If el = "" Then
+        If ma <> "Sin material identificado" Then el = "Pieza / placa (uso no indicado)" Else el = "Otros"
+    End If
+    va = ClasificaAttr("VARIEDAD", t)
+    me_ = MedidaDe(h, el)
+    If me_ = "" Then me_ = MedidaDe(Left$(t, 300), el)
+    If me_ = "" Then me_ = "Sin medida especificada"
+End Sub
+
+Private Sub OrdenarTxt(a() As String, ix() As Long, ByVal lo As Long, ByVal hi As Long)
+    Dim i As Long, j As Long, p As String, t As String, ti As Long
+    If lo >= hi Then Exit Sub
+    i = lo: j = hi: p = a((lo + hi) \ 2)
+    Do While i <= j
+        Do While a(i) < p
+            i = i + 1
+        Loop
+        Do While a(j) > p
+            j = j - 1
+        Loop
+        If i <= j Then
+            t = a(i): a(i) = a(j): a(j) = t
+            ti = ix(i): ix(i) = ix(j): ix(j) = ti
+            i = i + 1: j = j - 1
+        End If
+    Loop
+    If lo < j Then OrdenarTxt a, ix, lo, j
+    If i < hi Then OrdenarTxt a, ix, i, hi
+End Sub
+
+' ============================================================================
+'  COSTO POR M2 DE EDIFICACION (torre / villa)
+'  Lee la hoja oculta COSTO_M2 y genera un archivo nuevo con el costo por m2
+'  (mediana y rango), el desglose por partida y lo que no se considera.
+' ============================================================================
+' Acentos en el codigo: ~a=a acentuada, ~e, ~i, ~o, ~u, ~n, ^2=superindice 2, ~-=guion largo, ~==aprox
+Private Function Tx(ByVal s As String) As String
+    s = Replace(s, "~a", ChrW(225)): s = Replace(s, "~e", ChrW(233)): s = Replace(s, "~i", ChrW(237))
+    s = Replace(s, "~o", ChrW(243)): s = Replace(s, "~u", ChrW(250)): s = Replace(s, "~n", ChrW(241))
+    s = Replace(s, "^2", ChrW(178)): s = Replace(s, "~-", ChrW(8211)): s = Replace(s, "~=", ChrW(8776))
+    Tx = s
+End Function
+
+Private Sub FilaFondo(ws As Worksheet, ByVal r As Long, ByVal c1 As Long, ByVal c2 As Long, ByVal colorFondo As Long)
+    ws.Range(ws.Cells(r, c1), ws.Cells(r, c2)).Interior.Color = colorFondo
+End Sub
+
+Public Sub CostoM2Edificacion()
+    Dim op(1 To 2) As String, k As Long, tipo As String, tipoT As String
+    Dim wsC As Worksheet, ws As Worksheet, ult As Long, i As Long
+    Dim dL() As String, dV() As Double, dN() As String, nD As Long
+    Dim pL() As String, pMin() As Double, pMed() As Double, pMax() As Double, nP As Long
+    Dim xL() As String, xV() As Variant, nX As Long
+    Dim totMin As Double, totMax As Double, sec As String
+    Dim r As Long, H As Long, n0 As Long, n1 As Long, T As Long, r0 As Long
+    Dim NEGRO As Long, GRIS As Long, GTXT As Long
+    NEGRO = RGB(0, 0, 0): GRIS = RGB(237, 237, 237): GTXT = RGB(89, 89, 89)
+
+    If Not ExisteHoja(HOJA_CM2) Then
+        MsgBox "No se encontro la hoja " & HOJA_CM2 & ".", vbExclamation
+        Exit Sub
+    End If
+    op(1) = "Torre": op(2) = "Villa"
+    k = ElegirDeLista(Tx("Costo m^2 edificaci~on"), Tx("~Qu~e quieres calcular?"), op, 2, False)
+    If k = 0 Then Exit Sub
+    tipo = IIf(k = 1, "TORRE", "VILLA")
+    tipoT = LCase$(tipo)
+
+    ' ---- leer datos ----
+    Set wsC = ThisWorkbook.Worksheets(HOJA_CM2)
+    ult = wsC.UsedRange.Row + wsC.UsedRange.Rows.Count - 1
+    ReDim dL(1 To 50): ReDim dV(1 To 50): ReDim dN(1 To 50)
+    ReDim pL(1 To 100): ReDim pMin(1 To 100): ReDim pMed(1 To 100): ReDim pMax(1 To 100)
+    ReDim xL(1 To 50): ReDim xV(1 To 50)
+    For i = 5 To ult
+        If UCase$(Trim$(ValTxt(wsC.Cells(i, 1).Value))) = tipo Then
+            sec = UCase$(Trim$(ValTxt(wsC.Cells(i, 2).Value)))
+            Select Case sec
+            Case "DATO"
+                If nD < 50 Then
+                    nD = nD + 1
+                    dL(nD) = ValTxt(wsC.Cells(i, 3).Value): dV(nD) = ValNum(wsC.Cells(i, 5).Value): dN(nD) = ValTxt(wsC.Cells(i, 7).Value)
+                End If
+            Case "PARTIDA"
+                If nP < 100 Then
+                    nP = nP + 1
+                    pL(nP) = ValTxt(wsC.Cells(i, 3).Value)
+                    pMin(nP) = ValNum(wsC.Cells(i, 4).Value): pMed(nP) = ValNum(wsC.Cells(i, 5).Value): pMax(nP) = ValNum(wsC.Cells(i, 6).Value)
+                End If
+            Case "TOTAL"
+                totMin = ValNum(wsC.Cells(i, 4).Value): totMax = ValNum(wsC.Cells(i, 6).Value)
+            Case "NO CONSIDERA"
+                If nX < 50 Then
+                    nX = nX + 1
+                    xL(nX) = ValTxt(wsC.Cells(i, 3).Value)
+                    If IsNumeric(wsC.Cells(i, 5).Value) And Not IsEmpty(wsC.Cells(i, 5).Value) Then
+                        xV(nX) = CDbl(wsC.Cells(i, 5).Value)
+                    Else
+                        xV(nX) = ValTxt(wsC.Cells(i, 7).Value)
+                        If Len(xV(nX)) = 0 Then xV(nX) = "sin dato"
+                    End If
+                End If
+            End Select
+        End If
+    Next i
+    If nP = 0 Then
+        MsgBox "La hoja " & HOJA_CM2 & " no tiene partidas para " & tipo & ".", vbExclamation
+        Exit Sub
+    End If
+
+    Application.ScreenUpdating = False
+    Set ws = NuevaHojaEnLibroNuevo("Costo m2")
+    ws.Cells.Font.Name = "Calibri": ws.Cells.Font.Size = 11
+    ws.Columns(1).ColumnWidth = 3: ws.Columns(2).ColumnWidth = 44: ws.Columns(3).ColumnWidth = 13
+    ws.Columns(4).ColumnWidth = 15: ws.Columns(5).ColumnWidth = 13: ws.Columns(6).ColumnWidth = 9
+
+    H = 5 + nD + 1: n0 = H + 1: n1 = n0 + nP - 1: T = n1 + 1
+
+    ws.Cells(2, 2).Value = Tx("COSTO POR M^2 DE ") & tipo
+    ws.Cells(2, 2).Font.Bold = True: ws.Cells(2, 2).Font.Size = 16
+
+    ' ---- costo principal (mediana) y rango ----
+    FilaFondo ws, 4, 2, 6, NEGRO
+    ws.Rows(4).RowHeight = 34
+    ws.Cells(4, 2).Value = Tx("Costo por m^2 ") & tipoT & "  (mediana)"
+    With ws.Cells(4, 2).Font
+        .Bold = True
+        .Size = 13
+        .Color = RGB(255, 255, 255)
+    End With
+    ws.Cells(4, 2).IndentLevel = 1
+    ws.Cells(4, 4).Formula = "=D" & T
+    ws.Cells(4, 4).NumberFormat = """$""#,##0"
+    With ws.Cells(4, 4).Font
+        .Bold = True
+        .Size = 18
+        .Color = RGB(255, 255, 255)
+    End With
+    ws.Cells(4, 4).HorizontalAlignment = -4152
+    ws.Cells(4, 5).Formula = "=""Rango $""&TEXT(C" & T & ",""#,##0"")&"" " & ChrW(8211) & " $""&TEXT(E" & T & ",""#,##0"")"
+    ws.Cells(4, 5).Font.Size = 10: ws.Cells(4, 5).Font.Color = RGB(255, 255, 255): ws.Cells(4, 5).IndentLevel = 1
+    ws.Range("B4:F4").VerticalAlignment = -4108
+
+    ' ---- datos (m2, departamentos...) ----
+    For i = 1 To nD
+        r = 4 + i
+        ws.Cells(r, 2).Value = dL(i): ws.Cells(r, 2).Font.Bold = True: ws.Cells(r, 2).IndentLevel = 1
+        ws.Cells(r, 4).Value = dV(i): ws.Cells(r, 4).Font.Bold = True
+        If dV(i) <> Int(dV(i)) Or dV(i) >= 1000 Then ws.Cells(r, 4).NumberFormat = "#,##0.00" Else ws.Cells(r, 4).NumberFormat = "#,##0"
+        FilaFondo ws, r, 2, 4, GRIS
+        If Len(dN(i)) > 0 Then
+            ws.Cells(r, 5).Value = dN(i)
+            With ws.Cells(r, 5).Font
+                .Size = 9
+                .Italic = True
+                .Color = GTXT
+            End With
+        End If
+    Next i
+
+    ' ---- desglose: minimo / mediana / maximo ----
+    FilaFondo ws, H, 2, 6, NEGRO
+    ws.Cells(H, 2).Value = "Considerando": ws.Cells(H, 3).Value = Tx("M~inimo")
+    ws.Cells(H, 4).Value = Tx("Mediana (gu~ia)"): ws.Cells(H, 5).Value = Tx("M~aximo"): ws.Cells(H, 6).Value = "%"
+    With ws.Range(ws.Cells(H, 2), ws.Cells(H, 6)).Font
+        .Bold = True
+        .Color = RGB(255, 255, 255)
+    End With
+    ws.Range(ws.Cells(H, 3), ws.Cells(H, 6)).HorizontalAlignment = -4152
+    ws.Cells(H, 2).IndentLevel = 1
+    For i = 1 To nP
+        r = n0 + i - 1
+        ws.Cells(r, 2).Value = pL(i): ws.Cells(r, 2).IndentLevel = 1
+        ws.Cells(r, 3).Value = pMin(i): ws.Cells(r, 4).Value = pMed(i): ws.Cells(r, 5).Value = pMax(i)
+        ws.Cells(r, 6).Formula = "=D" & r & "/$D$" & T
+        ws.Cells(r, 3).Font.Color = GTXT: ws.Cells(r, 5).Font.Color = GTXT: ws.Cells(r, 4).Font.Bold = True
+        With ws.Range(ws.Cells(r, 2), ws.Cells(r, 6)).Borders(9)   ' xlEdgeBottom
+            .LineStyle = 1: .Weight = 2: .Color = RGB(208, 208, 208)
+        End With
+    Next i
+    ws.Range(ws.Cells(n0, 3), ws.Cells(T, 5)).NumberFormat = "#,##0;-#,##0;""" & ChrW(8211) & """"
+    ws.Range(ws.Cells(n0, 6), ws.Cells(n1, 6)).NumberFormat = "0.0%"
+    ws.Cells(T, 2).Value = "Total": ws.Cells(T, 2).IndentLevel = 1
+    ws.Cells(T, 3).Value = totMin
+    ws.Cells(T, 4).Formula = "=SUM(D" & n0 & ":D" & n1 & ")"
+    ws.Cells(T, 5).Value = totMax
+    ws.Cells(T, 6).Formula = "=SUM(F" & n0 & ":F" & n1 & ")": ws.Cells(T, 6).NumberFormat = "0%"
+    FilaFondo ws, T, 2, 6, GRIS
+    ws.Range(ws.Cells(T, 2), ws.Cells(T, 6)).Font.Bold = True
+    ws.Cells(T + 1, 2).Value = Tx("M~inimo y m~aximo del total = la ") & tipoT & Tx(" m~as barata y la m~as cara de las referencias; la mediana es la cifra gu~ia.")
+    With ws.Cells(T + 1, 2).Font
+        .Size = 9
+        .Italic = True
+        .Color = GTXT
+    End With
+
+    ' ---- no considera (se suma sobre la mediana) ----
+    r = T + 3
+    ws.Cells(r, 2).Value = "No considera": ws.Cells(r, 2).Font.Bold = True
+    ws.Cells(r, 4).Value = "Si se quiere incluir": ws.Cells(r, 4).Font.Bold = True: ws.Cells(r, 4).Font.Size = 10
+    ws.Cells(r, 4).HorizontalAlignment = -4152
+    r0 = r + 1
+    For i = 1 To nX
+        r = r + 1
+        ws.Cells(r, 2).Value = ChrW(8226) & "  " & xL(i)
+        ws.Cells(r, 4).Value = xV(i)
+        ws.Cells(r, 4).NumberFormat = """" & ChrW(8776) & " $""#,##0"" / m" & ChrW(178) & """"
+        ws.Cells(r, 4).HorizontalAlignment = -4152
+        With ws.Range(ws.Cells(r, 2), ws.Cells(r, 4)).Font
+            .Size = 10
+            .Color = RGB(64, 64, 64)
+        End With
+    Next i
+    r = r + 1
+    ws.Cells(r, 2).Value = Tx("Costo por m^2 ") & tipoT & " = mediana + todo lo anterior"
+    ws.Cells(r, 2).Font.Bold = True: ws.Cells(r, 2).IndentLevel = 1
+    ws.Cells(r, 4).Formula = "=D" & T & "+SUM(D" & r0 & ":D" & (r - 1) & ")"
+    ws.Cells(r, 4).NumberFormat = """$""#,##0": ws.Cells(r, 4).Font.Bold = True
+    FilaFondo ws, r, 2, 4, GRIS
+    ws.Cells(r, 5).Formula = "=""Se aplica sobre la mediana ($""&TEXT(D" & T & ",""#,##0"")&""/m" & ChrW(178) & ")"""
+    With ws.Cells(r, 5).Font
+        .Size = 9
+        .Italic = True
+        .Color = GTXT
+    End With
+
+    ws.Activate
+    ActiveWindow.DisplayGridlines = False
+    ws.Range("A1").Select
+    Application.ScreenUpdating = True
+End Sub
